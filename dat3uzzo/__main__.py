@@ -328,6 +328,12 @@ def cmd_install(args) -> int:
 
 
 def cmd_uninstall(args) -> int:
+    from . import phone
+    try:
+        phone.disable()
+    except (OSError, subprocess.SubprocessError, KeyError, ValueError):
+        print("Phone routing could not be restored. The helper is still installed.", file=sys.stderr)
+        return 1
     try:
         migrate.run()  # an old helper, its state and its shortcut go too
     except (migrate.MigrationFailed, OSError) as e:

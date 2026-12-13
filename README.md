@@ -16,6 +16,7 @@ Both screenshots come from the stand-in test page in `eval/`, with made-up text.
 |---|---|---|
 | **Read aloud** (`t3-read-aloud`) | browser + helper | A speaker button on each finished reply. It reads the reply aloud, with a player (play, pause, seek, speed), word highlighting, follow-along scrolling and saved audio. |
 | **Sidebar peek** (`sidebar-peek`) | browser | While the main sidebar is closed, pointing at its button slides it in over the page. It slides away when the pointer leaves it, or after you open a thread from it. |
+| **Voice cues** (`voice-cues`) | browser + helper, opt-in | Hover over a sent prompt on desktop to see recent measurements. Learns your usual pace and pitch locally. Optional English word timing, recording archive and personal training. |
 | **Usage periods** (`usage-periods`) | client patch, optional | The Usage page with 180 days, 1 year and a custom range. Advanced: see [Client patches](#client-patches-advanced-optional). |
 
 ### Read aloud
@@ -38,6 +39,30 @@ Voice services:
 Word highlighting with OpenAI or OpenRouter adds speech-to-text at about $0.006 per audio minute (OpenAI's list price for `whisper-1`). Turn highlighting off in Settings to skip it. A reply played again from saved audio costs $0.
 
 The measured numbers for OpenAI Realtime with `gpt-realtime-2.1`: the first sound comes after about 1 to 2.6 seconds, and the helper makes about 3.8 seconds of audio per second, so you can seek ahead soon after the start. One hour of listening costs about $5.33.
+
+### Voice cues
+
+Turn on **Settings > General > daT3uzzo > Voice cues**. Reload with **Ctrl+R**. Dictate a chat prompt with the usual button or shortcut. Your draft stays clean. At send time the desktop add-on attaches a voice context record for the model. Hover over the sent message on the host PC to see the summary. The last desktop measurement also appears in **Voice cues**.
+
+The add-on measures the audio already going to T3 dictation. Desktop pace uses the transcript before optional cleanup. Phone pace uses the transcript returned by T3. Short clips under 4 seconds of spoken span omit pace. Times start at the first detected speech. The add-on can flag changes in rhythm, pitch oscillation and possible emphasis. With local English word timing enabled, it names a word only when the timing and both transcript versions agree. Otherwise it gives a time.
+
+**Privacy.** T3 stores the attached estimates with the message and sends them to your model provider. A copied reference, export or another client may expose a Voice marker or the associated data. Erasing the local archive does not remove chat history. Turn off Voice cues and reload to stop attaching new records. The add-on sends no additional audio to the model.
+
+The local helper can match a note by digest and send time if the client cannot attach a record. It keeps up to 128 fallback notes in memory for up to 24 hours. Edits, ambiguous matches and delayed sends can leave a message without a note. The stock phone relay needs a trusted prompt hook or a local lookup for model delivery. See [how delivery works](docs/HOW-IT-WORKS.md#voice-cues).
+
+Try the [standalone library and synthetic demo](https://github.com/daTuzzo/voice-cues) without installing T3. The [measurement guide](docs/VOICE-CUES.md) explains what changes in pitch, pace and pauses can tell you, with sources and limitations.
+
+No labels are required. After 6 usable samples, the note can compare your delivery with recent dictations. Optional desktop labels let you check whether your delivery resembles a previous example. Use **Voice cues** after dictating to label the latest sample. Matching needs 6 ordinary samples marked **Neutral** and 6 with another label. The add-on checks newer examples before reporting a possible match. A match cannot establish mood or intent.
+
+The browser keeps up to 96 sets of measurements and optional labels. **Reset profile** clears those browser samples. Other people using the same profile share its baseline. T3 still sends audio to your chosen transcription destination.
+
+On desktop and localhost, **Save recordings** enables a separate local archive. It saves microphone audio and both transcript versions when T3 adds dictation to the draft, even if you later discard the draft. It also keeps measurements, available word timings and labels. It skips cancelled recordings. The archive is an unencrypted SQLite file under your operating system account at `%LOCALAPPDATA%\dat3uzzo\dictation\archive.sqlite`. It drops the oldest entries to stay within 512 MiB and 1,024 recordings. **Stop saving** leaves existing recordings intact. **Erase archive** deletes the recordings, texts, archived labels and trained classifier. Use both erase controls for a full reset. Notes in chat history remain there.
+
+The archive and word timing switches start off on a new installation. When either is on, the add-on streams audio to the helper on this PC. **Disable word timing** reduces CPU use. No extra transcription service receives audio. For setup and training requirements see [Voice cues](docs/HOW-IT-WORKS.md#voice-cues).
+
+The browser add-on runs in the T3 web and desktop chat composer. It skips unrelated inputs, slash commands and microphone tests. For the phone app, see [Phone dictation](docs/HOW-IT-WORKS.md#phone-dictation). For an existing local recording, run `node tools/voice-cues.cjs recording.wav` with FFmpeg on PATH. An optional second argument names a transcript file for pace. This command runs without the browser profile.
+
+To check it, dictate a sentence, pause, then say another sentence. Send it unchanged and hover over the message on desktop.
 
 ### Sidebar peek
 
@@ -98,7 +123,8 @@ T3 Code has two copies of its page. The desktop app serves one from inside its `
 | Desktop app, macOS | No | macOS seals the app's files with its code signature. Use a browser with the userscript. |
 | Desktop app, Linux | No | The AppImage is read-only, and the deb installs as root. Use the browser. |
 | Browser, T3 server on Linux or macOS | Should work, not tested | The page patch and the helper are plain Python, and the unit tests run on Linux in CI. Nobody has run the helper with a real T3 Code on Linux or macOS yet. There is no autostart: start it at login with `python -m dat3uzzo serve`. |
-| T3 Code mobile app, a phone's browser | No | The mobile app has no web page, and a phone's `127.0.0.1` is the phone. |
+| T3 Code mobile app | Optional [desktop relay](docs/HOW-IT-WORKS.md#phone-dictation) | The stock iPhone app can send recordings through the paired PC. Hover on the PC. Device testing is pending. |
+| Phone browser | No desktop helper | A phone's `127.0.0.1` is the phone. |
 
 ## Turn add-ons on and off
 

@@ -230,6 +230,9 @@
         if (Array.isArray(m.kinds) && m.kinds.includes("client patch")) {
           try { clientExtras(m, r); } catch { /* the switch still works */ }
         }
+        if (m.id === "voice-cues" && ENABLED && on) {
+          try { window.__T3_VOICE_CUES__?.settings(r, C); } catch { /* keep the switch */ }
+        }
         card.append(r);
       }
       pollClient();

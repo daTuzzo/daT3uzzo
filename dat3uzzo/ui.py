@@ -14,7 +14,7 @@ An id in both places is one add-on with both kinds. The loader, the patcher, the
 
 The switches live in %LOCALAPPDATA%\\dat3uzzo\\ui.json, for example
     {"enabled": true, "mods": {"t3-read-aloud": true}}
-A missing or invalid file, or a missing key, means on: only an explicit false turns something off.
+Voice cues require an explicit true. Other add-ons default to on.
 The helper reads the file on every bundle request, so a change applies at the next page load (Ctrl+R),
 with no helper restart.
 """
@@ -30,11 +30,13 @@ from urllib.parse import quote
 from . import config
 
 NAME = "daT3uzzo"  # the name people see in Settings, the CLI and the desktop shortcuts
+VOICE_CUES = "voice-cues"
 CONTROL_SCRIPT = Path(__file__).with_name("ui_control.js")  # outside web/, so never an add-on
 _HEAD_BYTES = 4096
 
 # Helper-side add-ons, one line each: id -> (label, description). The only place they are declared.
 HELPER_MODS: dict[str, tuple[str, str]] = {
+    VOICE_CUES: ("Voice cues", "Local word timing and optional recording archive for chat dictation."),
     "t3-read-aloud": ("Read aloud (text to speech)",
                       "The /speak endpoint that turns a reply into speech, and /settings for voice keys."),
 }
@@ -112,7 +114,7 @@ def find_mods(folder: Path | None = None) -> list[Mod]:
 
 
 def read_state(path: Path | None = None) -> dict:
-    """Return {"enabled": bool, "mods": {id: bool}}. Missing, unreadable or invalid parts count as on."""
+    """Keep opt-in features off if a switch is missing or malformed."""
     path = path or state_file()
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))  # -sig: a BOM from a hand edit is fine
@@ -122,6 +124,9 @@ def read_state(path: Path | None = None) -> dict:
         data = {}
     raw = data.get("mods")
     mods = {str(k): v is not False for k, v in raw.items()} if isinstance(raw, dict) else {}
+    for key in (VOICE_CUES, "phone-relay"):
+        if key in mods:
+            mods[key] = data["mods"][key] is True
     return {"enabled": data.get("enabled") is not False, "mods": mods}
 
 
@@ -159,10 +164,14 @@ def set_mod(mod_id: str, on: bool, path: Path | None = None) -> dict:
     return state
 
 
+def _mod_on(state: dict, mod_id: str) -> bool:
+    return state["mods"].get(mod_id, mod_id != VOICE_CUES)
+
+
 def active(mod_id: str, path: Path | None = None) -> bool:
     """The one check a helper-side add-on makes before it acts: master switch and its own switch on."""
     state = read_state(path)
-    return state["enabled"] and state["mods"].get(mod_id, True)
+    return state["enabled"] and _mod_on(state, mod_id)
 
 
 def view(mods: list[Mod], state: dict) -> dict:
@@ -172,7 +181,7 @@ def view(mods: list[Mod], state: dict) -> dict:
     out = []
     for m in mods:
         item = {"id": m.id, "label": m.label, "desc": m.desc, "kinds": list(m.kinds),
-                "on": state["mods"].get(m.id, True)}
+                "on": _mod_on(state, m.id)}
         if "client patch" in m.kinds:
             item["status"] = statuses.get(m.id) or statuses.get("*")
         out.append(item)
@@ -224,10 +233,13 @@ def bundle(folder: Path | None = None, path: Path | None = None) -> bytes:
     load = []
     if state["enabled"]:
         for m in mods:
-            if m.path is None or not state["mods"].get(m.id, True):
+            if m.path is None or not _mod_on(state, m.id):
                 continue
             try:
-                code = m.path.read_text(encoding="utf-8")
+                lib = m.path.parent / "lib"
+                files = (lib / "yin.js", lib / "prosody.js", lib / "dictation.js",
+                         lib / "delivery.js", m.path) if m.id == VOICE_CUES else (m.path,)
+                code = "\n".join(path.read_text(encoding="utf-8") for path in files)
             except OSError:
                 continue
             load.append({"id": m.id, "code": guarded(m.id, code)})

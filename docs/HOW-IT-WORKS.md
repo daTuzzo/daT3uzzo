@@ -27,6 +27,54 @@ The read-aloud add-on finds replies through markers that T3 Code uses itself: `d
 
 T3 Code's packaging (`scripts/build-desktop-artifact.ts` in its repo) names the Nightly app "T3 Code (Nightly)" and the Stable app "T3 Code (Beta)". Both builds have the app id `com.t3tools.t3code`, and the per-user installer names the install folder after the app's package name, `t3code`. So both install to `%LOCALAPPDATA%\Programs\t3code`, one at a time. `status` prints which one it found. Both use the same T3 home.
 
+## Voice cues
+
+The switch requires an explicit `true`. With it on, the helper includes the MIT-licensed `yinInto` function from `@audio/pitch-yin` 1.1.1 and the local analyzer in the add-on. The browser observes T3's existing 16 kHz microphone stream only when the preparing session belongs to a chat draft. It counts words before optional cleanup and passes the original text and selection to T3, including queued Send. The session, owner and operation must still match. If T3 changes its React hooks or recording interface, the add-on skips the note.
+
+At send time, the desktop add-on recognizes T3's JSON chat dispatch or thread launch on the application socket. It appends a native `voice-cues` reference and record to the outgoing message. T3 expands the record for provider input on turn starts and steers. The record includes the note, numeric estimates, quality warnings and a reminder that words take priority. It excludes audio, clock timestamps and the underlying profile. T3 and the chosen provider can retain this context. The add-on hides the reference in the desktop bubble. Clients without the add-on may show an unresolved Voice chip. Audio analysis and recording storage are separate choices.
+
+The add-on holds up to eight pending drafts in page memory for matching. A known thread has ten minutes to send the same text. A separate pasted paragraph before or after a dictated draft of at least 32 characters is allowed. A new draft needs an exact launch match within two minutes. Retries reuse one record. Other edits, incompatible transports and unsupported versions may send only the original text. The field error rate is unknown.
+
+For hover and fallback, desktop also publishes a SHA-256 digest, the note and the thread ID if available. The authenticated helper reads the T3 message projection in read-only mode. Hover uses the message ID. The fallback matches exact text after normalizing line endings and outer whitespace. An unscoped phone upload needs at least 16 characters and a send within two minutes. Ambiguous matches are skipped. Identical messages can still be confused before binding. Run `python tools/voice-context.py` in a local T3 thread to inspect its latest user message.
+
+For a client without direct delivery, a compatible local provider can call `python tools/voice-context.py --hook` with absolute paths at `UserPromptSubmit` or `BeforeAgent`. Review the command before trusting it. It reads hook JSON on stdin, matches the native session to a unique active T3 thread, checks the submitted text against the latest user message and returns the matching note as additional context. It returns an empty object on failure or when the prompt already carries cues. A provider can skip hooks on steers or use a different session identity. An agent with shell access can still use the lookup. Neither path requires continuous listening.
+
+Read [the evidence and interpretation guide](VOICE-CUES.md) for units, clock and gap comparisons, and what to do when signals conflict.
+
+The analyzer compares voiced peaks with nearby speech. Level alone cannot identify stress because the speaker may have moved. Abrupt or sustained changes of level or bandwidth can suppress emphasis and calibration. The checks cannot recover lost frequencies or determine microphone distance. Pace includes internal pauses. Transcription may already have removed fillers.
+
+Rhythm follows the spacing of voiced intensity peaks. Regular pitch fluctuations in a sustained voiced second can produce an oscillation cue. The analyzer estimates jitter from successive cycle lengths and shimmer from cycle amplitudes. Harmonic balance and periodicity provide rough clues about breathy or pressed delivery. Vowels, background noise and mic processing affect these estimates. None is a medical measurement.
+
+For optional English word timing, install `vosk==0.3.45` in the helper environment and extract [the small US English model](https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip) under `%LOCALAPPDATA%\dat3uzzo\vosk-model-small-en-us-0.15`. Both use the Apache licence. Select **Enable word timing** in Voice cues. A local decoder works during recording. A word must contain the acoustic peak, pass the confidence check and appear once with matching context in each transcript. Late or uncertain timings leave the time alone. Sending does not wait for recognition.
+
+The existing helper accepts local, authenticated dictation connections. It buffers audio until the matching chat draft commits. The optional SQLite archive stores mono 16 kHz signed 16-bit PCM, the two dictated strings, timing and acoustic observations, and any label. A transaction binds each recording to its measurements and enforces the size limit. Switching saving off or erasing the archive invalidates unfinished writes. The browser has no endpoint to retrieve archived audio or text.
+
+The local baseline uses the most recent 32 usable samples. Optional label matching compares pitch, pitch spread, level variation, time in pauses and pace. The three nearest examples must agree and be closer than competing labels. The newest two samples of each eligible label stay out of training. A candidate label must match both of its reserved samples and none of the other reserved or sparsely labelled samples. This is a guard against confusing examples. Its error rate on a particular voice is unknown. A single pitch threshold would miss [documented differences between speakers](https://pubmed.ncbi.nlm.nih.gov/40413603/).
+
+With complete measurements, label matching also uses cycle variation, harmonic balance, periodicity, rhythm, ending pitch change and emphasis frequency. The optional trainer fits a linear classifier to 12 measurements per tagged recording. It reads no PCM or transcript. For each label, including Neutral, it needs 6 training examples across at least 2 sessions and 2 later examples. A gap of at least 30 minutes between tagged samples separates sessions. Ordinary use can supply those gaps. No continuous calibration session is needed.
+
+For **Train on GPU**, create a Python environment under `%LOCALAPPDATA%\dat3uzzo\voice-training` with a CUDA build of PyTorch. The button appears when enough usable labelled sessions exist. Training runs only when requested. Alternatively, run `python -m dat3uzzo.voice_train --device cpu` from the project with PyTorch installed. The trainer checks later sessions against a majority baseline. Activation requires better accuracy than that baseline, at least 75% recall per label and no incorrect non-neutral predictions on that check. These thresholds do not establish personal accuracy. The classifier abstains on weak or outlying samples. Correcting a previous label clears the classifier.
+
+Run `python -m unittest tests.test_voice_cues tests.test_voice_input tests.test_voice_training -v` with Node.js available. The optional fit test also needs PyTorch.
+
+### Phone dictation
+
+Use T3's microphone with the paired PC as the transcription destination. Keyboard dictation gives T3 text only. The optional relay supports the existing private Tailscale Serve HTTPS root on port 443 pointing at `http://127.0.0.1:3773`. It handles only `/api/voice/cloud/openai/transcribe`. Other providers and connections that bypass that route do not use it.
+
+From the add-on checkout with its Python environment active and Node.js on PATH, turn on **Voice cues**, then run `python -m dat3uzzo.phone on`. This restarts the helper and verifies its local listener before adding the route. Run `python -m dat3uzzo.phone status` for listener state and counters. Dictate in the phone app and send the transcript unchanged. Check that `measured` increases and hover over the message on the PC. The phone app has no tooltip.
+
+The existing T3 server authenticates and transcribes the request. The relay forwards the original response, including errors. It analyzes eligible native uploads only after successful transcription. T3 does not identify the destination field, so issue comments and scheduled tasks can also contribute measurements. The relay saves no phone audio or transcripts. Up to 96 usable measurements per paired session stay in memory while the worker runs. The relay estimates capture time from upload arrival and audio length, so network delay and trimming affect gaps. Changing sessions or restarting the helper can reset the baseline. A busy worker, a translation or an unusable recording can leave a transcript without a note.
+
+Turning off **Voice cues** stops measurements and keeps the proxy running. If the helper stops, phone transcription on this path can fail. Run `python -m dat3uzzo.phone off` to restore direct routing. It removes only the matching handler. Uninstall also restores that route.
+
+#### Separate custom build with visible notes
+
+The optional source patch writes a visible note into the chat draft. Skip this build when using the desktop relay. For the patch, run `python -m dat3uzzo.mobile <t3-repo> <new-file.patch> --ref <version-tag>`. This reads the chosen revision without changing the checkout. Use a clean feature branch at that revision. Run `git -C <t3-repo> apply --check <absolute-patch-path>`, then `git -C <t3-repo> apply <absolute-patch-path>`. Build and sign the mobile app with the normal T3 toolchain. To remove the change, reverse the patch with `git -C <t3-repo> apply -R <absolute-patch-path>` and rebuild.
+
+The custom build uses T3's existing phone decoder for iOS on-device transcription and the same samples T3 uploads for desktop transcription. Only the chat composer requests analysis. A background worker processes the samples while T3 transcribes. The composer waits up to 250 ms more for measurements, then keeps the original transcript if the worker is late. It retains up to 32 usable measurement sets in memory while the session lives. It saves no additional recordings and uses no manual labels. The desktop switch has no control over a custom phone build.
+
+To check the audio formats without a phone, run `node --test tests/phone-audio.cjs`. On a patched build, dictate in chat, pause and continue. Inspect the note before sending, then check that dictation in an issue comment adds only your words.
+
 ## Read-aloud in detail
 
 ### How highlighting gets its timings

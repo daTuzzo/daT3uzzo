@@ -26,7 +26,7 @@ from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
-from . import audio_cache, client_patch, config, origins, patcher, tts, ui
+from . import audio_cache, client_patch, config, origins, patcher, phone, tts, ui, voice_input
 from .cleanup import pieces, prepare, ramp, short_first
 from .realtime import RATE
 from .spoken_numbers import speak_numbers
@@ -107,6 +107,7 @@ def _route(url, verdict: str) -> Response | None:
     if url.path == "/health":
         body = json.dumps({
             "ok": True, "name": config.APP_ID, "model": config.MODEL,
+            "phone_pid": phone.pid,
             "key_saved": tts_keys.t3_key_state("openai") in ("value", "reference"), "pid": os.getpid(),
             "providers": tts.describe(), "preset": tts.PRESET,  # labels and capabilities, no key data
         }).encode()
@@ -139,6 +140,10 @@ def _route(url, verdict: str) -> Response | None:
         log.info("client restart requested: %s", message)
         status = HTTPStatus.ACCEPTED if started else HTTPStatus.CONFLICT
         return _response(status, json.dumps({"ok": started, "message": message}).encode(), "application/json")
+    if url.path == "/dictation":
+        if verdict not in ("local", "none"):
+            return _response(HTTPStatus.FORBIDDEN, b"local only\n", "text/plain")
+        return _switched_off(ui.VOICE_CUES)
     if url.path in ("/speak", "/settings"):
         if not _token_ok(url.query):
             return _response(HTTPStatus.FORBIDDEN, b"forbidden\n", "text/plain")
@@ -169,6 +174,9 @@ async def _wait_for_cancel(ws: ServerConnection) -> None:
 
 async def handler(ws: ServerConnection) -> None:
     path = urlsplit(ws.request.path).path if ws.request else "/speak"
+    if path == "/dictation":
+        await voice_input.handler(ws, TOKEN)
+        return
     if path == "/settings":
         await settings_handler(ws)
         return
@@ -411,7 +419,13 @@ async def run() -> None:
                      max_size=2**20, ping_interval=20, ping_timeout=60):
         watcher = asyncio.create_task(patcher.watch(home, block))
         client_switch = asyncio.create_task(client_patch.watch())
-        await STOP.wait()
-        watcher.cancel()
-        client_switch.cancel()
+        relay = asyncio.create_task(phone.watch())
+        try:
+            await STOP.wait()
+        finally:
+            watcher.cancel()
+            client_switch.cancel()
+            relay.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await relay
     log.info("stopped")

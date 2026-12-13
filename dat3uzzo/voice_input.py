@@ -1,0 +1,151 @@
+"""One local socket per recording. Only a successful draft commit can persist the buffer."""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import os
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+
+from websockets.exceptions import ConnectionClosed
+
+from . import config, ui, voice_context, voice_store, voice_train
+
+_decoder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dictation")
+_training = asyncio.Lock()
+
+
+def training_python():
+    return config.data_dir() / "voice-training" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def ready():
+    if not training_python().is_file():
+        return False
+    with voice_store.archive() as db:
+        rows = voice_train.examples(db)
+    try:
+        voice_train.split(rows)
+    except ValueError:
+        return False
+    return True
+
+
+def train():
+    # Keep the optional GPU runtime out of the resident helper.
+    process = subprocess.run(
+        [str(training_python()), "-m", "dat3uzzo.voice_train", "--device", "cuda"],
+        cwd=config.PROJECT_ROOT, capture_output=True, timeout=120, check=True,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    return json.loads(process.stdout)
+
+
+@lru_cache(maxsize=1)
+def _model():
+    import vosk
+    vosk.SetLogLevel(-1)
+    return vosk.Model(str(config.data_dir() / voice_store.MODEL_NAME))
+
+
+def available():
+    from importlib.util import find_spec
+    return (config.data_dir() / voice_store.MODEL_NAME / "am" / "final.mdl").is_file() and bool(find_spec("vosk"))
+
+
+def recognize(recognizer, data):
+    if recognizer is None:
+        from vosk import KaldiRecognizer
+        recognizer = KaldiRecognizer(_model(), 16000)
+        recognizer.SetWords(True)
+    if data is None:
+        result = recognizer.FinalResult()
+    elif recognizer.AcceptWaveform(data):
+        result = recognizer.Result()
+    else:
+        return recognizer, []
+    return recognizer, json.loads(result).get("result", [])
+
+
+async def handler(ws, token):
+    try:
+        # Keep the install token out of URLs and request logs.
+        first = await asyncio.wait_for(ws.recv(), 5)
+        if not isinstance(first, str) or not token or not hmac.compare_digest(first, token):
+            return
+        msg = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        if not ui.active(ui.VOICE_CUES) or not isinstance(msg, dict):
+            return
+        if msg.get("action") == "context.put":
+            await ws.send(json.dumps({"ok": voice_context.put(msg)}))
+            return
+        if msg.get("action") == "context.lookup":
+            note = await asyncio.to_thread(voice_context.lookup, thread=msg.get("thread"), message=msg.get("message"))
+            await ws.send(json.dumps({"note": note}))
+            return
+        capture = msg.get("action") == "capture"
+        training = msg.get("action") == "train"
+        report = None
+        if training:
+            if _training.locked():
+                return
+            async with _training:
+                if not await asyncio.to_thread(ready):
+                    return
+                report = await asyncio.to_thread(train)
+        state = await asyncio.to_thread(voice_store.control, {"action": "status"} if capture or training else msg)
+        if msg.get("action") == "erase":
+            voice_context.clear()
+        if not capture:
+            state.update(canTrain=await asyncio.to_thread(ready), report=report)
+        timing = state["timing"] and available()
+        await ws.send(json.dumps(dict(state, available=available())))
+        if not capture or not (state["saving"] or timing):
+            return
+
+        pcm = bytearray()
+        timings = []
+        recognizer = None
+        stopped = False
+        length = 0
+        while True:
+            frame = await asyncio.wait_for(ws.recv(), 180 if stopped else 30)
+            if not ui.active(ui.VOICE_CUES):
+                return
+            if isinstance(frame, bytes):
+                length += len(frame)
+                if stopped or not frame or len(frame) % 2 or length > voice_store.MAX_PCM:
+                    return
+                if state["saving"]:
+                    pcm.extend(frame)
+            elif frame == "stop" and not stopped and length:
+                stopped = True
+                frame = None
+            elif stopped and state["saving"]:
+                data = json.loads(frame)
+                if data.get("action") != "commit" or data.get("bytes") != length:
+                    return
+                saved = await asyncio.to_thread(voice_store.store, state["generation"], data, pcm, timings)
+                await ws.send(json.dumps({"saved": saved}))
+                return
+            else:
+                return
+            if timing:
+                try:
+                    recognizer, words = await asyncio.get_running_loop().run_in_executor(
+                        _decoder, recognize, recognizer, frame)
+                except Exception:
+                    timing = False
+                    await ws.send('{"timingError":true}')
+                else:
+                    if words:
+                        timings.extend(words)
+                        await ws.send(json.dumps({"words": words}))
+            if stopped and not state["saving"]:
+                return
+    except (TimeoutError, ConnectionClosed):
+        return
+    except Exception:
+        # No message bodies, transcripts or native decoder errors in the log.
+        await ws.close(code=1011, reason="Dictation helper unavailable")
