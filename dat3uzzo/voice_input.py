@@ -81,7 +81,8 @@ async def handler(ws, token):
             await ws.send(json.dumps({"ok": voice_context.put(msg)}))
             return
         if msg.get("action") == "context.lookup":
-            note = await asyncio.to_thread(voice_context.lookup, thread=msg.get("thread"), message=msg.get("message"))
+            note = await asyncio.to_thread(voice_context.lookup, thread=msg.get("thread"),
+                                           message=msg.get("message"), with_time=True)
             await ws.send(json.dumps({"note": note}))
             return
         capture = msg.get("action") == "capture"

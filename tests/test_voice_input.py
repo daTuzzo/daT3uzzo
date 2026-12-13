@@ -68,11 +68,13 @@ class DictationConnection(unittest.IsolatedAsyncioTestCase):
         for mid in ("other", "old", "edited", "reply", "absent"):
             self.assertIsNone(voice_context.lookup(message=mid))
         add("one", "sent", " " + text.replace("\n", "\r\n") + " ")
-        self.assertEqual(await send({"action": "context.lookup", "message": "sent"}), {"note": notes})
+        timed = (await send({"action": "context.lookup", "message": "sent"}))["note"]
+        when = db.execute("SELECT created_at FROM orchestration_v2_projection_messages WHERE message_id='sent'").fetchone()[0]
+        self.assertEqual(timed, notes[:-1] + datetime.fromisoformat(when).astimezone().strftime(" · sent %H:%M host local time]"))
         command = await asyncio.create_subprocess_exec(
             sys.executable, str(config.PROJECT_ROOT / "tools/voice-context.py"), stdout=asyncio.subprocess.PIPE)
         output, _ = await command.communicate()
-        self.assertEqual(output.decode().strip(), notes)
+        self.assertEqual(output.decode().strip(), timed)
         db.executescript("""
             CREATE TABLE orchestration_v2_projection_threads(thread_id, active_provider_thread_id);
             CREATE TABLE orchestration_v2_projection_provider_threads(thread_id, provider_thread_id, payload_json);
@@ -94,7 +96,7 @@ class DictationConnection(unittest.IsolatedAsyncioTestCase):
         for event in ("UserPromptSubmit", "BeforeAgent"):
             result = (await hook(event))["hookSpecificOutput"]
             self.assertEqual(result["hookEventName"], event)
-            self.assertIn(notes, result["additionalContext"])
+            self.assertIn(timed, result["additionalContext"])
             self.assertNotIn(text, result["additionalContext"])
         self.assertEqual(await hook(prompt="A different request"), {})
         self.assertEqual(await hook(session="unknown"), {})

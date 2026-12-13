@@ -16,6 +16,7 @@ function fixture() {
   const expire = [];
   const remember = vm.runInNewContext(source + "\nvoiceDelivery()", {
     window: { WebSocket: Socket }, URL, crypto: webcrypto, setTimeout: fn => expire.push(fn),
+    Date: class extends Date { constructor() { super(2026, 4, 18, 6, 3); } },
   });
   const socket = new Socket();
   const send = frame => JSON.parse(socket.send(JSON.stringify(frame)));
@@ -35,6 +36,8 @@ test("start, steer, queue and retransmit carry one native record, leaving the dr
     const [existing, voice] = sent.payload.context.records;
     assert.deepEqual(existing, original.records[0]);
     assert.equal(voice.payload.measurements, note);
+    assert.equal(voice.payload.sentLocal, "06:03");
+    assert.doesNotMatch(JSON.stringify(voice.payload), /2026|sleepy|tired/);
     assert.equal(sent.payload.text, text + " [Voice](t3-context://v1/voice-cues/" + voice.contextId + ")");
     assert.equal(request.payload.text, text);
     assert.deepEqual(send(request), sent);

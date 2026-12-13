@@ -45,10 +45,12 @@ function voiceDelivery() {
       const [owner, row] = candidates[0];
       const id = "vc_" + Array.from(crypto.getRandomValues(new Uint8Array(12)),
         b => b.toString(16).padStart(2, "0")).join("");
+      const now = new Date();
+      const sentLocal = [now.getHours(), now.getMinutes()].map(n => String(n).padStart(2, "0")).join(":");
       record = { version: 1, kind: "voice-cues", contextId: id, label: "Voice",
-        payload: { measurements: row.note, estimates: row.estimates,
+        payload: { sentLocal, measurements: row.note, estimates: row.estimates,
           scope: text === row.text ? "dictation" : "dictated portion only",
-          meaning: "Acoustic estimates only. St = semitones. Follow the words. Disregard uncertain audio. No mood, intent or permission follows from a cue." } };
+          meaning: "Local send time gives no evidence of when the speaker woke. St = semitones. Follow the words. Disregard uncertain audio. No mood, intent or permission follows from a cue." } };
       pending.delete(owner);
       sent.set(key, record);
       if (sent.size > 32) sent.delete(sent.keys().next().value);

@@ -62,7 +62,7 @@ def _message(thread, message):
         return db.execute(query, (key,)).fetchone()
 
 
-def lookup(*, thread=None, message=None):
+def lookup(*, thread=None, message=None, with_time=False):
     with _lock:
         while _recent and time.time() - _recent[0].received > 86400:
             _recent.popleft()
@@ -71,6 +71,13 @@ def lookup(*, thread=None, message=None):
         if not row:
             return None
         owner, mid, created, payload = row
+        instant = datetime.fromisoformat(created.replace("Z", "+00:00"))
+        sent = instant.timestamp()
+        local = instant.astimezone().strftime("%H:%M")
+
+        def display(note):
+            return f"{note[:-1]} · sent {local} host local time]" if with_time else note
+
         data = json.loads(payload)
         text = data["text"].strip().replace("\r\n", "\n").replace("\r", "\n")
         ref = re.search(r"\[Voice\]\(t3-context://v1/voice-cues/(vc_[a-f0-9]{24})\)$", text)
@@ -78,16 +85,15 @@ def lookup(*, thread=None, message=None):
             for record in data.get("context", {}).get("records", []):
                 if record.get("kind") == "voice-cues" and record.get("contextId") == ref[1]:
                     note = record.get("payload", {}).get("measurements")
-                    return note if _valid(note) else None
+                    return display(note) if _valid(note) else None
             return None
         digest = hashlib.sha256(text.encode()).hexdigest()
-        sent = datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp()
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
         return None
     with _lock:
         for cue in _recent:
             if cue.message == mid:
-                return cue.note if cue.digest == digest else None
+                return display(cue.note) if cue.digest == digest else None
         # A queued Send can beat analysis by a few seconds. An unscoped phone
         # upload or new draft needs a more distinctive match and a shorter window.
         matches = [cue for cue in _recent if not cue.message and cue.digest == digest
@@ -96,4 +102,4 @@ def lookup(*, thread=None, message=None):
         if len(matches) != 1:
             return None
         matches[0].message = mid
-        return matches[0].note
+        return display(matches[0].note)
