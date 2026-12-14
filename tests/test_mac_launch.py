@@ -111,7 +111,7 @@ class Launch(unittest.TestCase):
 
     def test_old_build_uses_keeper_and_never_quits_without_approval(self):
         self.assertEqual(self.launch(str(self.app)), 0)
-        self.keeper.assert_called_once_with(self.app)
+        self.keeper.assert_called_once_with(self.app.resolve())
         self.running.return_value = True
         self.assertEqual(self.launch(str(self.app)), 1)
         self.quit.assert_not_called()
