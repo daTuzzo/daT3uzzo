@@ -16,6 +16,7 @@ Both screenshots come from the stand-in test page in `eval/`, with made-up text.
 |---|---|---|
 | **Read aloud** (`t3-read-aloud`) | browser + helper | A speaker button on each finished reply. It reads the reply aloud, with a player (play, pause, seek, speed), word highlighting, follow-along scrolling and saved audio. |
 | **Sidebar peek** (`sidebar-peek`) | browser | While the main sidebar is closed, pointing at its button slides it in over the page. It slides away when the pointer leaves it, or after you open a thread from it. |
+| **Screen recorder** (`screen-recorder`) | Windows + helper, opt-in | Record a display or window and dictate a prompt. Stop adds an MP4 to the draft for review. |
 | **Voice cues** (`voice-cues`) | browser + helper, opt-in | Hover over a sent prompt on desktop to see recent measurements. Learns your usual pace and pitch locally. Optional English word timing, recording archive and personal training. |
 | **Usage periods** (`usage-periods`) | client patch, optional | The Usage page with 180 days, 1 year and a custom range. Advanced: see [Client patches](#client-patches-advanced-optional). |
 
@@ -63,6 +64,20 @@ The archive and word timing switches start off on a new installation. When eithe
 The browser add-on runs in the T3 web and desktop chat composer. It skips unrelated inputs, slash commands and microphone tests. For the phone app, see [Phone dictation](docs/HOW-IT-WORKS.md#phone-dictation). For an existing local recording, run `node tools/voice-cues.cjs recording.wav` with FFmpeg on PATH. An optional second argument names a transcript file for pace. This command runs without the browser profile.
 
 To check it, dictate a sentence, pause, then say another sentence. Send it unchanged and hover over the message on desktop.
+
+### Screen recorder
+
+On Windows, run `ffmpeg -h filter=gfxcapture`. Use a build with `hwnd`, `hmonitor` and the libx264 encoder on the helper's PATH. Restart the helper after updating it. Enable **Settings > General > daT3uzzo > Screen recorder** and reload T3. The controls work on the local desktop and localhost, in a chat that accepts file attachments.
+
+Click the camera next to Attach to record the main display. Use the arrow to pick another display or a visible application window. The microphone uses T3's usual dictation settings, including its transcription destination. Turn it off for silent capture. With **Voice cues** enabled, the same microphone samples supply the measurements.
+
+**System audio** starts off. It records all apps on the default Windows output, even during single-window capture. The MP4 keeps microphone and system sound on separate audio tracks. Players may play only the first track. Sound from speakers can still reach a physical microphone.
+
+Click Stop to add the clip to the draft, or use the cross to discard it. Review before sending. Recording stops automatically just before five minutes. Switching drafts during capture discards the video. The helper removes its temporary files when the session ends. T3 can store or upload staged attachments to the selected environment.
+
+The recorder uses Windows Graphics Capture through [FFmpeg](https://ffmpeg.org/ffmpeg-filters.html#gfxcapture) and the existing audio library. It leaves SnapShot and its shortcut alone. T3 includes local frame inspection guidance with the attached clip. A provider needs file and image access to follow it.
+
+To check it, record a short window demonstration, stop, and open the MP4 preview in the draft before sending.
 
 ### Sidebar peek
 

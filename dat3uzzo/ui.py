@@ -14,7 +14,7 @@ An id in both places is one add-on with both kinds. The loader, the patcher, the
 
 The switches live in %LOCALAPPDATA%\\dat3uzzo\\ui.json, for example
     {"enabled": true, "mods": {"t3-read-aloud": true}}
-Voice cues require an explicit true. Other add-ons default to on.
+Voice cues and screen recording require an explicit true.
 The helper reads the file on every bundle request, so a change applies at the next page load (Ctrl+R),
 with no helper restart.
 """
@@ -31,11 +31,13 @@ from . import config
 
 NAME = "daT3uzzo"  # the name people see in Settings, the CLI and the desktop shortcuts
 VOICE_CUES = "voice-cues"
+RECORDER = "screen-recorder"
 CONTROL_SCRIPT = Path(__file__).with_name("ui_control.js")  # outside web/, so never an add-on
 _HEAD_BYTES = 4096
 
 # Helper-side add-ons, one line each: id -> (label, description). The only place they are declared.
 HELPER_MODS: dict[str, tuple[str, str]] = {
+    RECORDER: ("Screen recorder", "Attach a Windows display or window recording to a chat draft."),
     VOICE_CUES: ("Voice cues", "Local word timing and optional recording archive for chat dictation."),
     "t3-read-aloud": ("Read aloud (text to speech)",
                       "The /speak endpoint that turns a reply into speech, and /settings for voice keys."),
@@ -124,7 +126,7 @@ def read_state(path: Path | None = None) -> dict:
         data = {}
     raw = data.get("mods")
     mods = {str(k): v is not False for k, v in raw.items()} if isinstance(raw, dict) else {}
-    for key in (VOICE_CUES, "phone-relay"):
+    for key in (VOICE_CUES, RECORDER, "phone-relay"):
         if key in mods:
             mods[key] = data["mods"][key] is True
     return {"enabled": data.get("enabled") is not False, "mods": mods}
@@ -165,7 +167,7 @@ def set_mod(mod_id: str, on: bool, path: Path | None = None) -> dict:
 
 
 def _mod_on(state: dict, mod_id: str) -> bool:
-    return state["mods"].get(mod_id, mod_id != VOICE_CUES)
+    return state["mods"].get(mod_id, mod_id not in (VOICE_CUES, RECORDER))
 
 
 def active(mod_id: str, path: Path | None = None) -> bool:

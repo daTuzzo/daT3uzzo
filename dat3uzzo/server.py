@@ -140,10 +140,10 @@ def _route(url, verdict: str) -> Response | None:
         log.info("client restart requested: %s", message)
         status = HTTPStatus.ACCEPTED if started else HTTPStatus.CONFLICT
         return _response(status, json.dumps({"ok": started, "message": message}).encode(), "application/json")
-    if url.path == "/dictation":
+    if url.path in ("/dictation", "/screen-recorder"):
         if verdict not in ("local", "none"):
             return _response(HTTPStatus.FORBIDDEN, b"local only\n", "text/plain")
-        return _switched_off(ui.VOICE_CUES)
+        return _switched_off(ui.VOICE_CUES if url.path == "/dictation" else ui.RECORDER)
     if url.path in ("/speak", "/settings"):
         if not _token_ok(url.query):
             return _response(HTTPStatus.FORBIDDEN, b"forbidden\n", "text/plain")
@@ -174,6 +174,10 @@ async def _wait_for_cancel(ws: ServerConnection) -> None:
 
 async def handler(ws: ServerConnection) -> None:
     path = urlsplit(ws.request.path).path if ws.request else "/speak"
+    if path == "/screen-recorder":
+        from . import screen_recorder
+        await screen_recorder.handler(ws, TOKEN)
+        return
     if path == "/dictation":
         await voice_input.handler(ws, TOKEN)
         return

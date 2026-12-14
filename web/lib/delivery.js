@@ -31,7 +31,14 @@ function voiceDelivery() {
         (msg.context && (msg.context.version !== 1 || !Array.isArray(msg.context.records) ||
           msg.context.records.length >= 200 || msg.context.guest))) return;
     const key = JSON.stringify([command.threadId, msg.messageId, command.commandId]);
-    const text = normalize(msg.text);
+    // The recorder adds a native file chip after the transcript commits. Match the spoken
+    // text without that chip but keep the attachment and the complete message on the wire.
+    let spoken = msg.text;
+    for (const file of msg.context?.records || []) {
+      if (file?.kind === "file" && /^Screen-(display|window)-mic(-system)?-[a-f0-9]{16}\.mp4$/.test(file.name))
+        spoken = spoken.replace("[" + file.name + "](t3-context://v1/file/" + file.contextId + ")", "");
+    }
+    const text = normalize(spoken);
     let record = sent.get(key);
     if (!record) {
       const candidates = [...pending].filter(([, row]) => {
@@ -49,7 +56,7 @@ function voiceDelivery() {
       const sentLocal = [now.getHours(), now.getMinutes()].map(n => String(n).padStart(2, "0")).join(":");
       record = { version: 1, kind: "voice-cues", contextId: id, label: "Voice",
         payload: { sentLocal, measurements: row.note, estimates: row.estimates,
-          scope: text === row.text ? "dictation" : "dictated portion only",
+          scope: normalize(msg.text) === row.text ? "dictation" : "dictated portion only",
           meaning: "Local send time gives no evidence of when the speaker woke. St = semitones. Follow the words. Disregard uncertain audio. No mood, intent or permission follows from a cue." } };
       pending.delete(owner);
       sent.set(key, record);
