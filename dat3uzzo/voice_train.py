@@ -9,8 +9,11 @@ from . import voice_store
 
 
 def examples(db):
-    return db.execute("""SELECT id, created, label, vector FROM samples
+    rows = db.execute("""SELECT id, created, label, vector, json_extract(data, '$.measurements.source.microphone')
+        FROM samples
         WHERE label IS NOT NULL AND vector IS NOT NULL ORDER BY created, id""").fetchall()
+    # Do not let a previous input or an unassigned recording teach the current one.
+    return [row for row in rows if row[4] == rows[-1][4] and row[4] != "unknown"]
 
 
 def split(rows):
@@ -84,6 +87,8 @@ def train(device):
         rows = examples(db)
     model, report = fit(rows, device)
     if model:
+        if rows[-1][4]:
+            model["microphone"] = rows[-1][4]
         with voice_store.archive() as db:
             if examples(db) != rows:
                 raise ValueError("Labels changed during training. Run training again.")

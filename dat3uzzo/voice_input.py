@@ -11,7 +11,7 @@ from functools import lru_cache
 
 from websockets.exceptions import ConnectionClosed
 
-from . import config, ui, voice_context, voice_store, voice_train
+from . import config, ui, voice_alignment, voice_context, voice_store, voice_train
 
 _decoder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dictation")
 _training = asyncio.Lock()
@@ -81,9 +81,9 @@ async def handler(ws, token):
             await ws.send(json.dumps({"ok": voice_context.put(msg)}))
             return
         if msg.get("action") == "context.lookup":
-            note = await asyncio.to_thread(voice_context.lookup, thread=msg.get("thread"),
-                                           message=msg.get("message"), with_time=True)
-            await ws.send(json.dumps({"note": note}))
+            result = await asyncio.to_thread(voice_context.lookup, thread=msg.get("thread"),
+                                             message=msg.get("message"), with_time=True, detailed=True)
+            await ws.send(json.dumps(result or {"note": None}))
             return
         capture = msg.get("action") == "capture"
         training = msg.get("action") == "train"
@@ -101,7 +101,9 @@ async def handler(ws, token):
         if not capture:
             state.update(canTrain=await asyncio.to_thread(ready), report=report)
         timing = state["timing"] and available()
-        await ws.send(json.dumps(dict(state, available=available())))
+        from importlib.util import find_spec
+        align = timing and find_spec("pocketsphinx") is not None
+        await ws.send(json.dumps(dict(state, available=available(), align=align)))
         if not capture or not (state["saving"] or timing):
             return
 
@@ -118,14 +120,25 @@ async def handler(ws, token):
                 length += len(frame)
                 if stopped or not frame or len(frame) % 2 or length > voice_store.MAX_PCM:
                     return
-                if state["saving"]:
+                if state["saving"] or align:
                     pcm.extend(frame)
             elif frame == "stop" and not stopped and length:
                 stopped = True
                 frame = None
-            elif stopped and state["saving"]:
+            elif stopped:
                 data = json.loads(frame)
-                if data.get("action") != "commit" or data.get("bytes") != length:
+                if data.get("action") == "align" and align:
+                    align = False
+                    try:
+                        matched = await asyncio.get_running_loop().run_in_executor(
+                            _decoder, voice_alignment.desktop, data.get("raw"), data.get("peaks"), pcm, timings)
+                    except Exception:
+                        matched = []
+                    await ws.send(json.dumps({"aligned": matched}))
+                    if not state["saving"]:
+                        return
+                    continue
+                if not state["saving"] or data.get("action") != "commit" or data.get("bytes") != length:
                     return
                 saved = await asyncio.to_thread(voice_store.store, state["generation"], data, pcm, timings)
                 await ws.send(json.dumps({"saved": saved}))
@@ -143,7 +156,7 @@ async def handler(ws, token):
                     if words:
                         timings.extend(words)
                         await ws.send(json.dumps({"words": words}))
-            if stopped and not state["saving"]:
+            if stopped and not (state["saving"] or align):
                 return
     except (TimeoutError, ConnectionClosed):
         return

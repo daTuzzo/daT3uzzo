@@ -40,6 +40,16 @@ def archive():
         file.chmod(0o600)
 
 
+def timing_enabled():
+    """The phone relay can check timing without creating or updating an archive."""
+    path = config.data_dir() / "dictation" / "archive.sqlite"
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.1)) as db:
+            return db.execute("SELECT timing FROM preferences WHERE id=1").fetchone() == (1,)
+    except sqlite3.Error:
+        return False
+
+
 def state(db):
     saving, timing, generation, model = db.execute(
         "SELECT saving,timing,generation,model FROM preferences WHERE id=1").fetchone()

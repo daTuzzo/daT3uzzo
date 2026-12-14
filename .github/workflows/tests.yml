@@ -35,6 +35,8 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Install requirements
         run: python -m pip install -r requirements.txt
+      - name: Install the phone relay dependency
+        run: npm ci --prefix dat3uzzo --ignore-scripts
       - name: Run the unit tests
         # Voice services, keys and T3 Code installs are local fakes: no network call and no key.
         env:

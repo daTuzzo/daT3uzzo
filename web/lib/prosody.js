@@ -159,10 +159,10 @@ function voiceAnalysis(yinInto) {
         used = HOP;
       }
     }
-    function finish(words, endedAt) {
+    function finish(words, endedAt, includeShort = false) {
       try {
         if (closed || clipped > samples * 0.01) return null;
-        const result = summarize(frames, words);
+        const result = summarize(frames, words, includeShort);
         if (result && Number.isSafeInteger(endedAt)) {
           const start = endedAt - Math.round(samples / 16);
           Object.assign(result.detail, { start, end: endedAt, offset: new Date(start).getTimezoneOffset() });
@@ -178,17 +178,19 @@ function voiceAnalysis(yinInto) {
     return rate >= 35 && rate <= 400 ? rate : null;
   }
 
-  function summarize(frames, words) {
+  function summarize(frames, words, includeShort) {
     const levels = frames.map(f => f.db);
     const high = quantile(levels, 0.9);
     const low = quantile(levels, 0.1);
     if (!(high > -52) || high - low < 2) return null;
     const floor = Math.max(-70, high - 32, Math.min(low + 7, high - 18));
     const voiced = frames.filter(f => f.hz && f.db > floor);
-    if (voiced.length < 20) return null;
+    if (voiced.length < (includeShort ? 6 : 20)) return null;
     const first = voiced[0].i, last = voiced.at(-1).i;
     const duration = (last - first + 2) * STEP;
-    if (duration < 0.85 || voiced.length * STEP < duration * 0.08) return null;
+    if (voiced.length * STEP < duration * 0.08) return null;
+    if (duration < 0.85 || voiced.length < 20)
+      return includeShort ? { words, duration, detail: {}, short: true } : null;
 
     const gaps = [];
     let start = first;
@@ -291,7 +293,7 @@ function voiceAnalysis(yinInto) {
       wobble, ending: ending === null ? null : rounded(ending),
       accentRate: rounded(60 * accents.length / duration)
     };
-    return { point, duration, first, gaps, accents, hz, wpm, ending, span, limited, detail };
+    return { point, words, duration, first, gaps, accents, hz, wpm, ending, span, limited, detail };
   }
 
   // Distances are in approximate perceptual units. A match describes resemblance to examples.
@@ -343,21 +345,52 @@ function voiceAnalysis(yinInto) {
     return held.every(r => (nearest(r) === label) === (r.label === label)) ? label : null;
   }
 
-  function alignedWord(peak, { timings, raw, cleaned }) {
-    if (!timings?.length || !raw || !cleaned) return "";
+  const normalize = s => typeof s === "string" ? s.toLowerCase().replace(/’/g, "'") : "";
+  const tokens = s => normalize(s).match(/[\p{L}\p{N}]+(?:'[\p{L}\p{N}]+)*/gu) || [];
+  const safeWord = w => typeof w === "string" && w.length <= 28 && /^[a-z]+(?:'[a-z]+)*$/.test(w);
+
+  function alignedWord(peak, { timings, aligned, raw, cleaned }) {
+    // A completed alignment vetoes the first pass, even when it found no safe word.
+    if (aligned !== undefined) timings = Array.isArray(aligned) && aligned.find(a => a?.i === peak.i)?.words;
+    if (!Array.isArray(timings) || !timings.length || !raw || !cleaned) return;
     const t = (peak.i + 1) * STEP;
-    const index = timings.findIndex(w => w.start + 0.03 <= t && w.end - 0.03 >= t);
+    const covers = w => Number.isFinite(w?.start) && Number.isFinite(w.end) &&
+      w.start + 0.03 <= t && w.end - 0.03 >= t;
+    const index = timings.findIndex(covers);
     const hit = timings[index];
-    if (!hit || !(hit.conf >= 0.88) || !/^[a-z]{2,28}$/.test(hit.word)) return "";
-    // A word must be unique in both transcripts and share context with the timed speech.
-    for (const text of [raw, cleaned]) {
-      const tokens = text.toLowerCase().match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu) || [];
-      const at = tokens.indexOf(hit.word);
-      if (at < 0 || at !== tokens.lastIndexOf(hit.word)) return "";
-      if (![-1, 1].some(d => timings[index + d]?.conf >= 0.7 &&
-          timings[index + d].word === tokens[at + d])) return "";
+    if (!hit || !(hit.conf >= 0.88) || timings.findIndex((w, j) => j !== index && covers(w)) >= 0) return;
+    const word = normalize(hit.word);
+    if (!safeWord(word) || word.length < 2) return;
+    const before = tokens(raw), after = tokens(cleaned);
+    const count = list => list.filter(w => w === word).length;
+    const repeats = count(before);
+    if (!repeats || count(after) !== repeats) return;
+    // Match the same contiguous phrase on both sides of cleanup. A repeated word
+    // needs two neighbours, and competing matches must identify the same occurrence.
+    for (let size = 5; size >= (repeats > 1 ? 3 : 2); size--) {
+      let match;
+      for (let left = Math.max(0, size - 3); left <= Math.min(size - 1, 2); left++) {
+        const start = index - left;
+        if (start < 0 || start + size > timings.length) continue;
+        const group = timings.slice(start, start + size);
+        if (group.some((w, j) => !Number.isFinite(w?.conf) || w.conf < 0.7 || w.conf > 1 ||
+            !safeWord(normalize(w.word)) || !Number.isFinite(w.start) || !Number.isFinite(w.end) ||
+            w.start < 0 || w.end <= w.start ||
+            (j && (w.start < group[j - 1].end - 0.01 || w.start - group[j - 1].end >= 0.4)))) continue;
+        const words = group.map(w => normalize(w.word)), phrase = words.join(" ");
+        if (phrase.length > 64 || words.filter(w => w === word).length !== 1) continue;
+        function position(list) {
+          const at = list.findIndex((_, i) => words.every((w, j) => list[i + j] === w));
+          if (at < 0 || list.some((_, i) => i > at && words.every((w, j) => list[i + j] === w))) return -1;
+          return at + left;
+        }
+        const a = position(before), b = position(after);
+        if (a < 0 || b < 0 || count(before.slice(0, a)) !== count(after.slice(0, b))) continue;
+        if (match && (match.a !== a || match.b !== b)) return;
+        match = { word, phrase, a, b };
+      }
+      if (match) return match;
     }
-    return hit.word;
   }
 
   function timeComparisons({ point, detail }, history) {
@@ -403,8 +436,50 @@ function voiceAnalysis(yinInto) {
     return cues;
   }
 
+  // Distilled from matched public speech performances in eval/delivery_rank.py.
+  // The model can veto a change. It cannot label a speaker's mood.
+  function strength({ point, detail }) {
+    if (!detail) return null;
+    const values = [point[0], point[1], point[2], detail.jitter, detail.shimmer, detail.balance, detail.periodicity];
+    if (!values.every(Number.isFinite)) return null;
+    const weights = [0.27476692, 0.06975669, 0.24630798, 0.17044449, -0.05550381, -0.07064836, 0.08715968];
+    return values.reduce((total, x, i) => total + weights[i] * x, 0);
+  }
+
+  function personalDelivery(result, recent) {
+    if (recent.length < 12) return [];
+    const ranks = [0, 4].map(i => {
+      const current = result.point[i];
+      const below = recent.reduce((sum, r) =>
+        sum + (r.point[i] < current ? 1 : r.point[i] === current ? 0.5 : 0), 0);
+      return Math.round(100 * below / recent.length);
+    });
+    const cues = ["pitch rank " + ranks[0] + "%, pace rank " + ranks[1] + "% vs " + recent.length + " prior"];
+    const current = strength(result);
+    const prior = recent.filter(row => strength(row) !== null);
+    if (current === null || prior.length < 12) return cues;
+    const center = quantile(prior.map(row => row.point[0]));
+    const delta = rounded(result.point[0] - center);
+    const mad = quantile(prior.map(row => Math.abs(row.point[0] - center)));
+    if (Math.abs(delta) < Math.max(6.1, 2.5 * mad) || Math.abs(delta) >= 10) return cues;
+    const scores = prior.map(strength);
+    const difference = current - quantile(scores);
+    if (difference * Math.sign(delta) >= 0.822312)
+      cues.push("possibly " + (delta > 0 ? "stronger" : "softer") + " delivery");
+    return cues;
+  }
+
   function describe(result, rows = [], context = {}) {
     const { point, wpm, duration, first, gaps, accents, ending, span, detail } = result;
+    const timing = { wordCount: result.words, spokenMilliseconds: Math.round(duration * 1000),
+      durationSeconds: rounded(duration), paceWpm: wpm ?? null };
+    if (Number.isSafeInteger(detail.start)) {
+      const start = new Date(detail.start);
+      timing.recordedLocal = [start.getHours(), start.getMinutes(), start.getSeconds()]
+        .map(n => String(n).padStart(2, "0")).join(":");
+    }
+    if (result.short) return { note: "[Voice cues · recording too short for reliable measurements]",
+      usable: false, limited: true, measurements: { ...timing, quality: "uncertain", flags: ["too short"] } };
     const cues = [];
     rows = rows.filter(r => Array.isArray(r?.point) && r.point.length === 6 && r.point.every(Number.isFinite) &&
       (!Number.isSafeInteger(detail.start) || r.detail?.end == null ||
@@ -412,26 +487,31 @@ function voiceAnalysis(yinInto) {
     const recent = rows.slice(-32);
     const bandwidthDrop = recent.length >= 6 && point[5] < quantile(recent.map(r => r.point[5])) - 7;
     const limited = result.limited || bandwidthDrop;
-    const usable = !limited && duration >= 4 && point.every(Number.isFinite) && span < 16;
+    // Octave jumps can give a plausible median, accent and finish on a bad track.
+    const pitchOK = result.hz > 0 && Number.isFinite(span) && span < 16;
+    const usable = !limited && duration >= 4 && point.every(Number.isFinite) && pitchOK;
     const measurements = {
       quality: limited ? "uncertain" : "estimated",
       flags: [...(detail.qualityFlags || []), ...(bandwidthDrop ? ["below recent bandwidth"] : [])],
-      durationSeconds: rounded(duration), paceWpm: wpm, pauses: gaps.length, quietPercent: point[3],
-      medianHz: result.hz ? rounded(result.hz) : null, pitchSpanSt: span == null ? null : rounded(span),
-      pitchDriftSt: detail.driftPitch, finishSt: detail.ending, levelRangeDb: point[2],
+      ...timing, pauses: gaps.length, quietPercent: point[3],
+      medianHz: pitchOK ? rounded(result.hz) : null, pitchSpanSt: pitchOK ? rounded(span) : null,
+      pitchDriftSt: pitchOK ? detail.driftPitch : null, finishSt: pitchOK ? detail.ending : null,
+      levelRangeDb: point[2], brightnessDb: point[5],
       rhythmPeaksPerActiveSecond: detail.beats, periodicityPercent: detail.periodicity,
       jitterPercent: detail.jitter, shimmerPercent: detail.shimmer, harmonicBalanceDb: detail.balance
     };
     if (usable && recent.length >= 6) {
       const baseline = index => quantile(recent.map(r => r.point[index]));
       measurements.recent = { count: recent.length, medianHz: rounded(100 * 2 ** (baseline(0) / 12)),
-        paceWpm: baseline(4), pitchSpanSt: baseline(1), quietPercent: baseline(3) };
+        paceWpm: baseline(4), pitchSpanSt: baseline(1), quietPercent: baseline(3),
+        levelRangeDb: baseline(2), brightnessDb: baseline(5) };
     }
     if (limited) return { note: "[Voice cues · " + (wpm ? "~" + wpm + " wpm · " : "") +
       "recording quality uncertain]", usable, limited, measurements };
     if (wpm) cues.push("~" + wpm + " wpm");
     cues.push(duration.toFixed(1) + "s spoken span");
-    if (result.hz && span < 16) {
+    if (!pitchOK) cues.push("pitch tracking uncertain");
+    else {
       let pitch = "median pitch " + Math.round(result.hz) + " Hz";
       if (usable && recent.length >= 6) {
         const delta = rounded(point[0] - quantile(recent.map(r => r.point[0])));
@@ -439,8 +519,8 @@ function voiceAnalysis(yinInto) {
       }
       cues.push(pitch);
     }
-    if (usable) cues.push(...timeComparisons(result, rows));
-    if (Math.abs(detail.driftPitch) >= 1 && Math.abs(detail.driftPitch) < 10)
+    if (usable) cues.push(...personalDelivery(result, recent), ...timeComparisons(result, rows));
+    if (pitchOK && Math.abs(detail.driftPitch) >= 1 && Math.abs(detail.driftPitch) < 10)
       cues.push("last vs first quarter " + detail.driftPitch + " st");
     if (recent.length >= 6) {
       for (const [index, threshold, up, down] of [
@@ -456,7 +536,7 @@ function voiceAnalysis(yinInto) {
         }
       }
     }
-    if (span !== null && span < 16) {
+    if (pitchOK) {
       cues.push("pitch span " + rounded(span) + " semitones");
     }
     if (gaps.length) {
@@ -464,14 +544,14 @@ function voiceAnalysis(yinInto) {
       cues.push((gaps.length > 1 ? gaps.length + " pauses, longest " : "pause ") +
         longest.seconds.toFixed(1) + "s at " + time(longest.i - first) + " (" + point[3] + "% quiet)");
     }
-    for (const p of accents.sort((a, b) => a.i - b.i)) {
-      const word = alignedWord(p, context);
-      cues.push("possible emphasis" + (word ? " on “" + word + "”" : "") +
-        " at " + time(p.i - first) + " (+" + Math.round(p.gain) + " dB)");
+    for (const p of pitchOK ? accents.slice().sort((a, b) => a.i - b.i) : []) {
+      const match = alignedWord(p, context);
+      if (match) cues.push("possible emphasis on “" + match.word + "” in “" + match.phrase +
+        "” (+" + Math.round(p.gain) + " dB)");
     }
     if (detail.change) cues.push("rhythm " + (detail.change.faster ? "quickens" : "slows") +
       " near " + time(detail.change.i - first));
-    if (detail.wobble) cues.push(detail.wobble.hz + " Hz pitch oscillation near " + time(detail.wobble.i - first));
+    if (pitchOK && detail.wobble) cues.push(detail.wobble.hz + " Hz pitch oscillation near " + time(detail.wobble.i - first));
     const valid = recent.filter(r => features(r));
     if (usable && features(result) && valid.length >= 6) {
       const deviation = (key, floor) => {
@@ -485,7 +565,7 @@ function voiceAnalysis(yinInto) {
       if (deviation("jitter", 0.8) > 1 || deviation("shimmer", 2) > 1)
         cues.push("more cycle variation than usual (jitter " + detail.jitter + "%, shimmer " + detail.shimmer + "%)");
     }
-    if (Math.abs(ending) >= 2.5 && Math.abs(ending) < 11) cues.push(ending > 0 ? "rising finish" : "falling finish");
+    if (pitchOK && Math.abs(ending) >= 2.5 && Math.abs(ending) < 11) cues.push(ending > 0 ? "rising finish" : "falling finish");
     const resemblance = usable && (context.model ? predict(features(result), context.model) : match(result, rows));
     if (resemblance) cues.push("resembles self-tagged " + resemblance.toLowerCase() + " examples, uncertain");
     while (cues.join(" · ").length > 768) cues.pop();

@@ -42,3 +42,50 @@ class Routing(unittest.TestCase):
             with self.assertRaises(ValueError):
                 phone.route(True)
             self.assertEqual(serve.call_args.args, ("--bg", "--https=443", "--set-path=" + phone.PATH, "off"))
+
+    def test_chat_can_be_added_and_removed_without_touching_transcription(self):
+        both = copy.deepcopy(self.after)
+        phone.handlers(both)[phone.CHAT] = phone.CHAT_TARGET
+        for on, start, end in [(True, self.after, both), (False, both, self.after)]:
+            with patch.object(phone, "_serve", side_effect=[start, None, end]) as serve:
+                phone.route(on, phone.CHAT)
+                self.assertEqual(serve.call_args_list[1].args,
+                                 ("--bg", "--https=443", "--set-path=/ws",
+                                  phone.BASE + "/ws" if on else "off"))
+                self.assertEqual(serve.call_count, 3)
+        with patch.object(phone, "_serve", side_effect=[self.after, None, dict(both, extra=True), None]) as serve:
+            with self.assertRaises(ValueError):
+                phone.route(True, phone.CHAT)
+            self.assertEqual(serve.call_args.args, ("--bg", "--https=443", "--set-path=/ws", "off"))
+        with patch.object(phone, "configured", return_value=True), patch.object(phone, "_serve", return_value=both), \
+                patch.object(phone, "route") as route, patch.object(phone.ui, "set_mod"):
+            phone.disable()
+            self.assertEqual([c.args for c in route.call_args_list], [(False, "/ws"), (False,)])
+
+    def test_never_take_over_an_existing_chat_service(self):
+        for key in ["/ws", "/ws/"]:
+            state = copy.deepcopy(self.after)
+            phone.handlers(state)[key] = {"Proxy": "http://127.0.0.1:1337"}
+            with self.assertRaises(ValueError):
+                phone.check(state, True, phone.CHAT)
+        with self.assertRaises(ValueError):
+            phone.check(self.before, True, "/")
+
+    def test_history_is_separate_and_only_our_private_route_is_removed(self):
+        base = copy.deepcopy(self.after)
+        phone.handlers(base)[phone.CHAT] = phone.CHAT_TARGET
+        after = copy.deepcopy(base)
+        phone.handlers(after)[phone.HISTORY] = phone.HISTORY_TARGET
+        with patch.object(phone, "_serve", side_effect=[base, None, after]) as serve:
+            phone.route(True, phone.HISTORY)
+            self.assertEqual(serve.call_args_list[1].args,
+                             ("--bg", "--https=443", "--set-path=" + phone.HISTORY,
+                              phone.HISTORY_TARGET["Proxy"]))
+        with patch.object(phone, "configured", return_value=True), patch.object(phone, "_serve", return_value=after), \
+                patch.object(phone, "route") as route, patch.object(phone.ui, "set_mod"):
+            phone.disable()
+            self.assertEqual([c.args for c in route.call_args_list],
+                             [(False, phone.HISTORY), (False, phone.CHAT), (False,)])
+        phone.handlers(base)[phone.HISTORY + "other"] = {"Proxy": "http://127.0.0.1:1337"}
+        with self.assertRaises(ValueError):
+            phone.check(base, True, phone.HISTORY)

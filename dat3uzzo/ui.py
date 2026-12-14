@@ -240,7 +240,7 @@ def bundle(folder: Path | None = None, path: Path | None = None) -> bytes:
             try:
                 lib = m.path.parent / "lib"
                 files = (lib / "yin.js", lib / "prosody.js", lib / "dictation.js",
-                         lib / "delivery.js", m.path) if m.id == VOICE_CUES else (m.path,)
+                         lib / "delivery.js", lib / "voice-display.js", m.path) if m.id == VOICE_CUES else (m.path,)
                 code = "\n".join(path.read_text(encoding="utf-8") for path in files)
             except OSError:
                 continue

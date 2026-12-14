@@ -54,6 +54,18 @@ class VoiceArchive(unittest.TestCase):
         with self.assertRaises(ValueError):
             voice_train.split([(str(i), i, store.LABELS[i % 2], "[]") for i in range(20)])
 
+    def test_examples_follow_only_the_most_recent_labelled_input(self):
+        version = store.control(dict(action="saving", on=True))["generation"]
+        for i, mic in enumerate((None, "Mic ABC123", "Mic FED321", "Mic ABC123")):
+            row = sample(i)
+            if mic:
+                row["measurements"]["source"] = {"device": "Desktop", "microphone": mic}
+            store.store(version, row, bytes(32), [])
+            store.control(dict(action="label", id=row["id"], label="Neutral"))
+        with store.archive() as db:
+            rows = voice_train.examples(db)
+            self.assertEqual([r[0] for r in rows], [sample(1)["id"], sample(3)["id"]])
+
     @unittest.skipUnless(importlib.util.find_spec("torch"), "optional training runtime")
     def test_fit_and_refuse_contradictory_labels(self):
         version = store.control(dict(action="saving", on=True))["generation"]

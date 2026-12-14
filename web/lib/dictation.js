@@ -36,12 +36,13 @@ function voiceHelper() {
     const context = { timings: [] };
     const pending = [];
     let state, bytes = 0, stopped = false, committed = false, complete = false, submitted;
-    let resolve;
+    let resolve, aligned;
     const saved = new Promise(done => { resolve = done; });
     function finish(ok) {
       if (complete) return;
       complete = true;
       pending.length = 0;
+      aligned?.([]);
       resolve(ok);
       if (!ok && committed && state?.saving) report("Recording was not saved");
       socket.close();
@@ -63,12 +64,20 @@ function voiceHelper() {
         for (const data of pending.splice(0)) send(data);
         if (submitted) submit();
       } else if (msg.words) context.timings.push(...msg.words);
+      else if (msg.aligned) {
+        context.aligned = msg.aligned;
+        aligned?.(msg.aligned);
+        aligned = null;
+      }
       else if (msg.timingError) report("Word timing unavailable");
       else if ("saved" in msg) finish(msg.saved);
     }, () => finish(false));
 
     function submit() {
-      if (!state.saving) return finish(false);
+      if (!state.saving) {
+        if (!aligned) finish(false);
+        return;
+      }
       send(JSON.stringify({ action: "commit", id, bytes, ...submitted }));
     }
     return {
@@ -85,6 +94,14 @@ function voiceHelper() {
         send(pcm);
       },
       stop() { stopped = true; send("stop"); },
+      align(raw, peaks) {
+        if (!complete && stopped && state?.align && peaks.length && raw.length <= 60000) {
+          context.aligned = [];
+          const result = new Promise(done => { aligned = done; });
+          send(JSON.stringify({ action: "align", raw, peaks }));
+          return result;
+        }
+      },
       commit(data) {
         if (complete || !stopped) return;
         committed = true;

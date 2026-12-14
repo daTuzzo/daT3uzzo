@@ -24,7 +24,8 @@ const analysis = analyzer();
 
 /** @param {Array<{point: number[], detail: object}>} rows */
 export function summarize(result, transcript, rows) {
-  const rate = analysis.pace(analysis.countWords(transcript), result.duration);
+  result.words = analysis.countWords(transcript);
+  const rate = analysis.pace(result.words, result.duration);
   result.wpm = result.point[4] = rate;
   const { note, usable } = analysis.describe(result, rows);
   return { note, sample: usable ? { point: result.point, detail: result.detail } : null };

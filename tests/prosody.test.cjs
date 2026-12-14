@@ -19,10 +19,37 @@ test("pitch level, spread and quiet share survive without labels", () => {
   assert.match(note, /median pitch 12\d Hz/);
   assert.match(note, /pitch span/);
   assert.match(note, /13% quiet/);
-  assert.match(note, /150 wpm.*possible emphasis/);
+  assert.match(note, /150 wpm/);
+  assert.doesNotMatch(note, /emphasis/);
   assert.equal(voice.describe(clip(125, noon, { gain: 0.1 })).note, note);
   assert.doesNotMatch(note, /recent|clock|gap|self-tagged/i);
   assert.equal(sample.detail.start, noon - 7000);
+});
+
+test("word timing survives contractions, pauses, repeated words and harmless cleanup", () => {
+  const sample = clip();
+  const t = (sample.accents[0].i + 1) * 0.02;
+  const timings = ["it", "just", "doesn't", "work", "yet"].map((word, i) =>
+    ({ word, start: t + (i - 2) * 0.3 - 0.15, end: t + (i - 2) * 0.3 + 0.15, conf: 0.97 }));
+  const raw = "Well, it just doesn't work yet. That doesn't surprise me.";
+  const cleaned = "It just doesn’t work yet. That doesn’t surprise me.";
+  const note = changes => voice.describe(sample, [], { raw, cleaned, timings, ...changes }).note;
+  assert.match(note({}), /possible emphasis on “doesn't” in “it just doesn't work yet” \(\+\d+ dB\)/);
+  assert.doesNotMatch(note({}), /emphasis at|emphasis.*\ds \(/);
+  const moved = timings.map(w => ({ ...w, start: w.start + 8, end: w.end + 8 }));
+  assert.doesNotMatch(note({ timings: moved }), /emphasis/);
+  assert.doesNotMatch(note({ cleaned: "That doesn't surprise me." }), /emphasis/);
+  assert.doesNotMatch(note({ raw: raw + raw, cleaned: cleaned + cleaned }), /emphasis/);
+  assert.doesNotMatch(note({ cleaned: "It just works." }), /emphasis/);
+  assert.doesNotMatch(note({ aligned: [] }), /emphasis/);
+  assert.doesNotMatch(note({ timings: timings.map(w => ({ ...w, conf: 0.2 })) }), /emphasis/);
+  assert.doesNotMatch(note({ timings: timings.map(w => ({ ...w, start: w.start + 0.14 })) }), /emphasis/);
+  for (const bad of [null, { ...timings[2], word: null }, { ...timings[2], conf: 2 }]) {
+    const result = note({ timings: timings.with(2, bad) });
+    assert.match(result, /150 wpm/);
+    assert.doesNotMatch(result, /emphasis/);
+  }
+  assert.doesNotMatch(note({ aligned: {} }), /emphasis/);
 });
 
 test("report even small deltas, reserve unusual for large changes", () => {
@@ -79,4 +106,48 @@ test("degraded audio cannot contaminate personal comparisons", () => {
   const stream = voice.recording();
   stream.push(new Float32Array(16000));
   assert.equal(stream.finish(1), null);
+});
+
+test("suspect pitch tracking cannot imply emphasis, direction or a personal change", () => {
+  const sample = clip();
+  sample.span = sample.point[1] = 22;
+  sample.detail.driftPitch = 4;
+  const prior = Array(12).fill(clip(99, noon - day));
+  const { note, measurements, usable } = voice.describe(sample, prior);
+  assert.equal(usable, false);
+  assert.match(note, /pitch tracking uncertain/);
+  assert.doesNotMatch(note, /median pitch|pitch span|emphasis|finish|quarter|intensity/);
+  for (const key of ["medianHz", "pitchSpanSt", "pitchDriftSt", "finishSt"])
+    assert.equal(measurements[key], null);
+  assert.match(note, /wpm.*pause/);
+});
+
+test("delivery strength requires personal history and corroboration, even for large pitch changes", () => {
+  const base = clip(110, noon - day);
+  const prior = Array(12).fill(base);
+  const raised = structuredClone(base);
+  raised.point[0] += 7;
+  raised.hz *= 2 ** (7/12);
+  raised.detail.start += day;
+  raised.detail.end += day;
+  const cue = sample => voice.describe(sample, prior).note;
+  assert.match(cue(raised), /possibly stronger delivery/);
+  assert.match(cue(raised), /pitch rank 100%.*12 prior/);
+  assert.doesNotMatch(voice.describe(raised, prior.slice(1)).note, /delivery|rank/);
+  const softer = structuredClone(raised);
+  softer.point[0] -= 14;
+  softer.hz /= 2 ** (14/12);
+  assert.match(cue(softer), /possibly softer delivery/);
+  assert.doesNotMatch(cue(clip(130)), /delivery/);
+  assert.doesNotMatch(cue(clip(220)), /delivery/);
+  const mismatch = structuredClone(raised);
+  mismatch.detail.periodicity -= 20;
+  assert.doesNotMatch(cue(mismatch), /delivery/);
+  const missing = structuredClone(raised);
+  missing.detail.balance = null;
+  assert.doesNotMatch(cue(missing), /delivery/);
+  const wide = prior.map((row,i) => ({...row, point:[row.point[0] + i - 6, ...row.point.slice(1)]}));
+  assert.doesNotMatch(voice.describe(raised, wide).note, /delivery/);
+  const rejected = voice.describe({...raised, limited:true}, prior);
+  assert.doesNotMatch(rejected.note, /rank|delivery/);
 });

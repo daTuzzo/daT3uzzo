@@ -1,5 +1,7 @@
 "use strict";
 const { setImmediate: yieldTurn } = require("node:timers/promises");
+const { hash } = require("node:crypto");
+const { crc32 } = require("node:zlib");
 const analysis = require("../web/lib/prosody.js")(require("../web/lib/yin.js"));
 
 // T3's encodeSpeechPcmRequest puts a little-endian length and UTF-8 options ahead of the PCM.
@@ -8,7 +10,7 @@ const MAX_OPTIONS = 300000;
 const MAX_SAMPLES = 900 * 16000;
 const MAX_BODY = 4 + MAX_OPTIONS + MAX_SAMPLES * 4;
 
-async function analyze(body, text, rows, cancelled = () => false, receivedAt = Date.now()) {
+async function analyze(body, text, rows, cancelled = () => false, receivedAt = Date.now(), verify) {
   if (typeof text !== "string" || !text.trim() || text.length > 60000 ||
       /^\s*[!/]/.test(text) || text.includes("[Voice cues") || body.length < 5) return null;
   const header = body.readUInt32LE(0);
@@ -37,33 +39,61 @@ async function analyze(body, text, rows, cancelled = () => false, receivedAt = D
       await yieldTurn();
     }
     if (cancelled()) return null;
-    const result = stream.finish(analysis.countWords(text), receivedAt);
+    const result = stream.finish(analysis.countWords(text), receivedAt, true);
     if (!result) return null;
-    const { note, usable } = analysis.describe(result, rows);
-    return { note, sample: usable ? { point: result.point, detail: result.detail } : null };
+    const { note, usable, measurements, limited } = analysis.describe(result, rows);
+    if (verify && !limited && measurements.medianHz && result.accents?.length) {
+      // Copy only the short windows around peaks. The first frame covers two hops.
+      const windows = result.accents.map(({ i }) => {
+        const center = (i + 1) * 320;
+        const lo = Math.max(0, center - 24000), hi = Math.min(count, center + 24000);
+        const pcm = Buffer.alloc((hi - lo) * 2);
+        if (width === 2) body.copy(pcm, 0, start + lo * 2, start + hi * 2);
+        else for (let j = lo; j < hi; j++) {
+          const value = Math.round(body.readFloatLE(start + j * 4) * 32768);
+          pcm.writeInt16LE(Math.max(-32768, Math.min(32767, value)), (j - lo) * 2);
+        }
+        return { i, pcm: pcm.toString("base64") };
+      });
+      verify(windows, result);
+    }
+    return { note, estimates: measurements, sample: usable ? { point: result.point, detail: result.detail } : null };
   } finally {
     stream.clear();
   }
 }
 
 // Each paired session gets an independent, memory-only baseline.
-function phoneProfile() {
+function phoneProfile(align) {
   const rows = [];
   return async function observe(audio, original, cancelled = () => false, receivedAt) {
     try {
       const payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(original));
-      const result = await analyze(audio, payload?.text, rows, cancelled, receivedAt);
+      let verification;
+      const result = await analyze(audio, payload?.text, rows, cancelled, receivedAt,
+        align && ((windows, clip) => { verification = { windows, clip }; }));
       if (!result || cancelled()) return null;
+      const prior = verification && rows.slice();
       if (result.sample) {
         rows.push(result.sample);
         if (rows.length > 96) rows.shift();
       }
       if (!result.note) return null;
-      const digest = require("node:crypto").createHash("sha256")
-        .update(payload.text.trim().replace(/\r\n?/g, "\n")).digest("hex");
-      return { digest, note: result.note };
+      const text = payload.text.trim().replace(/\r\n?/g, "\n");
+      // CRC only indexes possible starts. A full SHA-256 match is required.
+      const data = { digest: hash("sha256", text), anchor: crc32(text.slice(0, 12)),
+        length: text.length, note: result.note, estimates: result.estimates };
+      // Send takes a snapshot of this note. A late reply cannot mutate a sent record.
+      if (verification) enrich(data, align, text, verification, prior).catch(() => {});
+      return data;
     } catch { return null; }
   };
+}
+
+async function enrich(data, align, text, { windows, clip }, prior) {
+  const aligned = await align(text, windows);
+  if (aligned?.length)
+    data.note = analysis.describe(clip, prior, { aligned, raw: text, cleaned: text }).note;
 }
 
 module.exports = { analyze, MAX_BODY, phoneProfile };

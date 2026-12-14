@@ -22,6 +22,7 @@ class Cue:
     thread: str | None
     received: float
     message: str | None = None
+    details: dict | None = None
 
 
 _recent: deque[Cue] = deque(maxlen=128)
@@ -37,7 +38,59 @@ def _valid(note):
     return isinstance(note, str) and re.fullmatch(r"\[Voice cues · [^\[\]\r\n]{1,768}\]", note)
 
 
-def put(data):
+def _numbers(data, keys):
+    return {k: data[k] for k in keys if k in data and
+            (data[k] is None or (type(data[k]) in (int, float) and abs(data[k]) <= 1000000))}
+
+
+def _take(part):
+    """Only display known fields. The source record can come from another client."""
+    note = part.get("measurements")
+    if not _valid(note):
+        raise ValueError("Invalid voice note")
+    # Older records may have timed peaks with no matched word. Leave history intact.
+    note = re.sub(r" · possible emphasis at [^·\]]+(?= · |\])", "", note)
+    if note == "[Voice cues]":
+        raise ValueError("No usable voice cues")
+    result = {"measurements": note}
+    source = part.get("source") or {}
+    if source.get("device") in ("Desktop", "Browser", "Mobile", "iPhone", "iPad", "iOS device",
+                                 "Android device", "Android phone", "Android tablet"):
+        mic = source.get("microphone")
+        known = isinstance(mic, str) and re.fullmatch(r"Mic [A-F0-9]{6}", mic)
+        result["source"] = {"device": source["device"], "microphone": mic if known else "unknown"}
+    e = part.get("estimates") or {}
+    if e.get("quality") in ("estimated", "uncertain"):
+        common = ("medianHz", "paceWpm", "pitchSpanSt", "quietPercent", "levelRangeDb", "brightnessDb")
+        values = _numbers(e, common + ("durationSeconds", "wordCount", "spokenMilliseconds", "pauses",
+                          "pitchDriftSt", "finishSt", "rhythmPeaksPerActiveSecond", "periodicityPercent",
+                          "jitterPercent", "shimmerPercent", "harmonicBalanceDb"))
+        values["quality"] = e["quality"]
+        values["flags"] = [flag for flag in ("low bandwidth", "abrupt change", "sustained drift",
+                           "below recent bandwidth", "too short") if flag in (e.get("flags") or [])]
+        if re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d", str(e.get("recordedLocal"))):
+            values["recordedLocal"] = e["recordedLocal"]
+        if isinstance(e.get("recent"), dict):
+            values["recent"] = _numbers(e["recent"], common + ("count",))
+        result["estimates"] = values
+    if isinstance(part.get("range"), dict):
+        result["range"] = _numbers(part["range"], ("start", "end", "lineStart", "lineEnd"))
+    if type(part.get("take")) is int and 1 <= part["take"] <= 128:
+        result["take"] = part["take"]
+    return result
+
+
+def _details(parts, mixed):
+    if not 1 <= len(parts) <= 128:
+        raise ValueError("Invalid take count")
+    scope = "dictated portion only" if mixed or len(parts) > 1 else "dictation"
+    if len(parts) == 1:
+        return dict(_take(parts[0]), scope=scope)
+    return {"scope": scope, "measurements": f"[Voice cues · {len(parts)} dictated sections]",
+            "segments": [_take(p) for p in parts]}
+
+
+def put(data, *, from_relay=False):
     digest, note, thread = (data.get(key) for key in ("digest", "note", "thread"))
     if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
         return False
@@ -45,8 +98,13 @@ def put(data):
         return False
     if thread is not None and not (isinstance(thread, str) and 0 < len(thread) <= 256):
         return False
+    try:
+        parts = data.get("segments")
+        details = _details(parts if parts is not None else [dict(data, measurements=note)], parts is not None)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
     with _lock:
-        _recent.append(Cue(digest, note, thread, time.time()))
+        _recent.append(Cue(digest, details["measurements"], thread, time.time(), details=details))
     return True
 
 
@@ -62,7 +120,7 @@ def _message(thread, message):
         return db.execute(query, (key,)).fetchone()
 
 
-def lookup(*, thread=None, message=None, with_time=False):
+def lookup(*, thread=None, message=None, with_time=False, detailed=False):
     with _lock:
         while _recent and time.time() - _recent[0].received > 86400:
             _recent.popleft()
@@ -75,25 +133,37 @@ def lookup(*, thread=None, message=None, with_time=False):
         sent = instant.timestamp()
         local = instant.astimezone().strftime("%H:%M")
 
-        def display(note):
-            return f"{note[:-1]} · sent {local} host local time]" if with_time else note
+        def display(note, details=None):
+            timed = f"{note[:-1]} · sent {local} host local time]" if with_time else note
+            if not detailed:
+                return timed
+            return {**(details or {}), "note": timed, "sentLocal": local}
 
         data = json.loads(payload)
         text = data["text"].strip().replace("\r\n", "\n").replace("\r", "\n")
-        ref = re.search(r"\[Voice\]\(t3-context://v1/voice-cues/(vc_[a-f0-9]{24})\)$", text)
-        if ref:
-            for record in data.get("context", {}).get("records", []):
-                if record.get("kind") == "voice-cues" and record.get("contextId") == ref[1]:
-                    note = record.get("payload", {}).get("measurements")
-                    return display(note) if _valid(note) else None
-            return None
+        refs = []
+        while ref := re.search(r"\[Voice\]\(t3-context://v1/voice-cues/(vc_[a-f0-9]{24})\)$", text):
+            refs.append(ref[1])
+            if len(refs) > 128:
+                return None
+            text = text[:ref.start()].rstrip()
+        if refs:
+            records = {r["contextId"]: r["payload"] for r in data["context"]["records"]
+                       if r.get("kind") == "voice-cues"}
+            parts, mixed = [], False
+            for key in reversed(refs):
+                fields = records[key]
+                mixed |= fields.get("scope") == "dictated portion only"
+                parts.extend(fields.get("segments", [fields]))
+            details = _details(parts, mixed)
+            return display(details["measurements"], details)
         digest = hashlib.sha256(text.encode()).hexdigest()
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
         return None
     with _lock:
         for cue in _recent:
             if cue.message == mid:
-                return display(cue.note) if cue.digest == digest else None
+                return display(cue.note, cue.details) if cue.digest == digest else None
         # A queued Send can beat analysis by a few seconds. An unscoped phone
         # upload or new draft needs a more distinctive match and a shorter window.
         matches = [cue for cue in _recent if not cue.message and cue.digest == digest
@@ -102,4 +172,4 @@ def lookup(*, thread=None, message=None, with_time=False):
         if len(matches) != 1:
             return None
         matches[0].message = mid
-        return display(matches[0].note)
+        return display(matches[0].note, matches[0].details)

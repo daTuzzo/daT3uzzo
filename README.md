@@ -17,7 +17,7 @@ Both screenshots come from the stand-in test page in `eval/`, with made-up text.
 | **Read aloud** (`t3-read-aloud`) | browser + helper | A speaker button on each finished reply. It reads the reply aloud, with a player (play, pause, seek, speed), word highlighting, follow-along scrolling and saved audio. |
 | **Sidebar peek** (`sidebar-peek`) | browser | While the main sidebar is closed, pointing at its button slides it in over the page. It slides away when the pointer leaves it, or after you open a thread from it. |
 | **Screen recorder** (`screen-recorder`) | Windows + helper, opt-in | Record a display or window and dictate a prompt. Stop adds an MP4 to the draft for review. |
-| **Voice cues** (`voice-cues`) | browser + helper, opt-in | Hover over a sent prompt on desktop to see recent measurements. Learns your usual pace and pitch locally. Optional English word timing, recording archive and personal training. |
+| **Voice cues** (`voice-cues`) | browser + helper, opt-in | Click the waveform beside Copy on a dictated message to see its measurements. Learns your usual pace and pitch locally. Optional English word timing, recording archive and personal training. |
 | **Usage periods** (`usage-periods`) | client patch, optional | The Usage page with 180 days, 1 year and a custom range. Advanced: see [Client patches](#client-patches-advanced-optional). |
 
 ### Read aloud
@@ -43,19 +43,27 @@ The measured numbers for OpenAI Realtime with `gpt-realtime-2.1`: the first soun
 
 ### Voice cues
 
-Turn on **Settings > General > daT3uzzo > Voice cues**. Reload with **Ctrl+R**. Dictate a chat prompt with the usual button or shortcut. Your draft stays clean. At send time the desktop add-on attaches a voice context record for the model. Hover over the sent message on the host PC to see the summary. The last desktop measurement also appears in **Voice cues**.
+Turn on **Settings > General > daT3uzzo > Voice cues**. Reload with **Ctrl+R**. Dictate a chat prompt with the usual button or shortcut. Your draft stays clean. At send time the desktop add-on attaches a voice context record for the model. The last desktop measurement also appears in **Voice cues**.
 
-The add-on measures the audio already going to T3 dictation. Desktop pace uses the transcript before optional cleanup. Phone pace uses the transcript returned by T3. Short clips under 4 seconds of spoken span omit pace. Times start at the first detected speech. The add-on can flag changes in rhythm, pitch oscillation and possible emphasis. With local English word timing enabled, it names a word only when the timing and both transcript versions agree. Otherwise it gives a time.
+On the host PC, hover over a sent message to reveal its controls. Click the waveform beside Copy to open **Voice details**. You can also tab to the button and press **Enter** or **Space**. Click the waveform again, click outside the panel or press **Esc** to close it.
+
+You can paste text before, between or after recordings in one draft. Each matched take has its own recording time, source, word count, pace and acoustic estimates. The model receives the takes separately. When all the displayed takes have usable rates, the summary divides their total words by their summed speaking time. Pasted words and time between recordings contribute nothing.
+
+The add-on measures the audio already going to T3 dictation. Desktop pace uses each transcript before optional cleanup. Phone pace uses each transcript returned by T3. Clips under 4 seconds of spoken span omit pace. Times within a take start at the first detected speech.
+
+With [local English word timing](docs/HOW-IT-WORKS.md#voice-cues) enabled, the Voice panel and the model can see a word and its surrounding phrase under **Possible emphasis**. The word must match the audio and survive cleanup. An ambiguous match or a reply that arrives after Send leaves that cue out. Other measurements still go through.
 
 **Privacy.** T3 stores the attached estimates with the message and sends them to your model provider. A copied reference, export or another client may expose a Voice marker or the associated data. Erasing the local archive does not remove chat history. Turn off Voice cues and reload to stop attaching new records. The add-on sends no additional audio to the model.
 
-The local helper can match a note by digest and send time if the client cannot attach a record. It keeps up to 128 fallback notes in memory for up to 24 hours. Edits, ambiguous matches and delayed sends can leave a message without a note. The stock phone relay needs a trusted prompt hook or a local lookup for model delivery. See [how delivery works](docs/HOW-IT-WORKS.md#voice-cues).
+The [phone relay](docs/HOW-IT-WORKS.md#phone-dictation) can attach the same context to messages from the stock mobile app. The phone draft stays clean. With chat routing on, tap **Voice** on a sent message to see its measurements and any recording warnings. For connections without direct delivery the helper keeps up to 128 fallback notes in memory for up to 24 hours. Edits, ambiguous matches and delayed sends can leave a message without a note. See [how delivery works](docs/HOW-IT-WORKS.md#voice-cues).
 
 Try the [standalone library and synthetic demo](https://github.com/daTuzzo/voice-cues) without installing T3. The [measurement guide](docs/VOICE-CUES.md) explains what changes in pitch, pace and pauses can tell you, with sources and limitations.
 
-No labels are required. After 6 usable samples, the note can compare your delivery with recent dictations. Optional desktop labels let you check whether your delivery resembles a previous example. Use **Voice cues** after dictating to label the latest sample. Matching needs 6 ordinary samples marked **Neutral** and 6 with another label. The add-on checks newer examples before reporting a possible match. A match cannot establish mood or intent.
+No labels are required. After 6 usable samples, the note can compare your delivery with recent dictations. After 12, it shows where pitch and pace rank on that input. Large changes can get an experimental stronger or softer delivery cue. Scoring runs locally during dictation without a GPU. See [the public speech experiment](docs/VOICE-CUES.md#what-the-public-speech-experiment-tested) for results and limits.
 
-The browser keeps up to 96 sets of measurements and optional labels. **Reset profile** clears those browser samples. Other people using the same profile share its baseline. T3 still sends audio to your chosen transcription destination.
+Optional desktop labels let you check whether your delivery resembles a previous example. Use **Voice cues** after dictating to label the latest sample. Matching needs 6 ordinary samples marked **Neutral** and 6 with another label. The add-on checks newer examples before reporting a possible match. A match cannot establish mood or intent.
+
+The browser keeps up to 96 sets of measurements and optional labels. It groups known inputs by a local microphone alias. The stock phone app reports the recording device but does not identify a headset or built-in microphone. **Reset profile** clears browser samples and aliases. Other people using the same input and profile share its baseline. T3 still sends audio to your chosen transcription destination.
 
 On desktop and localhost, **Save recordings** enables a separate local archive. It saves microphone audio and both transcript versions when T3 adds dictation to the draft, even if you later discard the draft. It also keeps measurements, available word timings and labels. It skips cancelled recordings. The archive is an unencrypted SQLite file under your operating system account at `%LOCALAPPDATA%\dat3uzzo\dictation\archive.sqlite`. It drops the oldest entries to stay within 512 MiB and 1,024 recordings. **Stop saving** leaves existing recordings intact. **Erase archive** deletes the recordings, texts, archived labels and trained classifier. Use both erase controls for a full reset. Notes in chat history remain there.
 
@@ -63,7 +71,7 @@ The archive and word timing switches start off on a new installation. When eithe
 
 The browser add-on runs in the T3 web and desktop chat composer. It skips unrelated inputs, slash commands and microphone tests. For the phone app, see [Phone dictation](docs/HOW-IT-WORKS.md#phone-dictation). For an existing local recording, run `node tools/voice-cues.cjs recording.wav` with FFmpeg on PATH. An optional second argument names a transcript file for pace. This command runs without the browser profile.
 
-To check it, dictate a sentence, pause, then say another sentence. Send it unchanged and hover over the message on desktop.
+To check it, dictate a sentence, paste a paragraph and dictate again. Send the message. Click the waveform on desktop or tap **Voice** on the paired phone to inspect both takes.
 
 ### Screen recorder
 
@@ -138,7 +146,7 @@ T3 Code has two copies of its page. The desktop app serves one from inside its `
 | Desktop app, macOS | No | macOS seals the app's files with its code signature. Use a browser with the userscript. |
 | Desktop app, Linux | No | The AppImage is read-only, and the deb installs as root. Use the browser. |
 | Browser, T3 server on Linux or macOS | Should work, not tested | The page patch and the helper are plain Python, and the unit tests run on Linux in CI. Nobody has run the helper with a real T3 Code on Linux or macOS yet. There is no autostart: start it at login with `python -m dat3uzzo serve`. |
-| T3 Code mobile app | Optional [desktop relay](docs/HOW-IT-WORKS.md#phone-dictation) | The stock iPhone app can send recordings through the paired PC. Hover on the PC. Device testing is pending. |
+| T3 Code mobile app | Optional [desktop relay](docs/HOW-IT-WORKS.md#phone-dictation) | Use the T3 microphone with the paired PC. With chat routing on, tap **Voice** on a sent message. |
 | Phone browser | No desktop helper | A phone's `127.0.0.1` is the phone. |
 
 ## Turn add-ons on and off

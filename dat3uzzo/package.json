@@ -1,0 +1,7 @@
+{
+  "name": "dat3uzzo-relay",
+  "private": true,
+  "dependencies": {
+    "ws": "8.23.2"
+  }
+}

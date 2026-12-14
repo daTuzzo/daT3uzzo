@@ -3,8 +3,11 @@ const http = require("node:http");
 const { readFileSync } = require("node:fs");
 const { createHash } = require("node:crypto");
 const { phoneProfile, MAX_BODY } = require("./phone-audio.cjs");
+const { peer, phoneChat, attachChat } = require("./phone-chat.cjs");
+const { MAX_BYTES } = require("./phone-preview.cjs");
 
 const PATH = "/api/voice/cloud/openai/transcribe";
+const HISTORY = "/api/orchestration/threads/";
 const HOST = "127.0.0.1";
 const MAX_REPLY = 256 * 1024;
 
@@ -26,24 +29,62 @@ function collect(stream, maximum) {
   return () => chunks && stream.complete ? Buffer.concat(chunks, size) : null;
 }
 
-function relay(enabled, publish, upstream = 3773) {
+// Older pages can arrive outside the chat socket. Transform only authenticated
+// mobile JSON responses. Stream large or unsupported replies unchanged.
+function historyResponse(reply, res, chat, id, proof) {
+  const h = headers(reply.headers);
+  const chunks = [];
+  let size = 0;
+  function accumulate(chunk) {
+    chunks.push(chunk);
+    size += chunk.length;
+    if (size <= MAX_BYTES) return;
+    reply.removeListener("data", accumulate);
+    res.writeHead(reply.statusCode, h);
+    for (const buffered of chunks) res.write(buffered);
+    chunks.length = 0;
+    reply.pipe(res);
+  }
+  reply.on("data", accumulate);
+  reply.once("end", () => {
+    if (res.headersSent || res.destroyed || !reply.complete) return;
+    const bytes = Buffer.concat(chunks, size);
+    const output = chat.history(id, proof, bytes);
+    if (output) {
+      h["content-length"] = String(output.length);
+      h["cache-control"] = "private, no-store";
+      for (const name of ["etag", "last-modified", "digest", "content-md5"]) delete h[name];
+    }
+    res.writeHead(reply.statusCode, h);
+    res.end(output || bytes);
+  });
+}
+
+function relay(enabled, publish, upstream = 3773, align) {
   const profiles = new Map();
+  const chat = phoneChat(enabled);
   let pending = 0, requests = 0, measured = 0;
-  return http.createServer((req, res) => {
+  const server = http.createServer((req, res) => {
     if (req.url === "/health" && req.method === "GET" && !req.headers["x-forwarded-for"]) {
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-      return res.end(JSON.stringify({ relay: process.pid, parent: process.ppid, requests, measured }));
+      return res.end(JSON.stringify({ relay: process.pid, parent: process.ppid, requests, measured, ...chat.stats }));
     }
-    if (req.url.split("?")[0] !== PATH || !["POST", "OPTIONS"].includes(req.method)) {
+    const path = req.url.split("?")[0];
+    const history = path.startsWith(HISTORY) && req.headers["x-forwarded-for"] &&
+      ["GET", "HEAD", "OPTIONS"].includes(req.method);
+    if (!history && (path !== PATH || !["POST", "OPTIONS"].includes(req.method))) {
       return res.writeHead(404).end();
     }
-    requests++;
+    if (!history) requests++;
     const receivedAt = Date.now();
     const h = headers(req.headers);
     // T3 authenticates the unchanged request. Browser uploads are measured in the composer.
-    const capture = req.method === "POST" && pending < 2 && h.authorization && h["x-forwarded-for"] &&
-      !h.origin && !h["sec-fetch-mode"] && !h["content-encoding"] &&
-      /CFNetwork|Darwin|T3Code/i.test(h["user-agent"] || "") &&
+    const mobile = h.authorization && h["x-forwarded-for"] && !h.origin && !h["sec-fetch-mode"] &&
+      /CFNetwork|Darwin|T3Code/i.test(h["user-agent"] || "");
+    const preview = history && mobile && req.method === "GET" &&
+      /^[^/]+(?:\/(?:history|bounded))?$/.test(path.slice(HISTORY.length)) && peer(h);
+    if (preview) h["accept-encoding"] = "identity";
+    const capture = req.method === "POST" && pending < 2 && mobile && !h["content-encoding"] &&
       Number(h["content-length"] || 0) <= MAX_BODY && enabled();
     let audio, released = false, analyzing = false;
     if (capture) {
@@ -63,6 +104,10 @@ function relay(enabled, publish, upstream = 3773) {
     const outgoing = http.request({ host: HOST, port: upstream, method: req.method,
       path: req.url, headers: h, timeout: 140000 }, reply => {
       reply.on("error", failure);
+      if (preview && reply.statusCode === 200 && !reply.headers["content-encoding"] &&
+          /^application\/json\b/i.test(reply.headers["content-type"] || "") &&
+          Number(reply.headers["content-length"] || 0) <= MAX_BYTES)
+        return historyResponse(reply, res, chat, preview, h.dpop);
       res.writeHead(reply.statusCode, headers(reply.headers));
       if (capture && reply.statusCode === 200 && !reply.headers["content-encoding"]) {
         const response = collect(reply, MAX_REPLY);
@@ -71,14 +116,22 @@ function relay(enabled, publish, upstream = 3773) {
           try {
             const body = audio(), json = response();
             if (!body || !json || !enabled() || res.destroyed) return;
-            const key = createHash("sha256").update(h.authorization).digest("hex");
-            const observe = profiles.get(key) || phoneProfile();
+            const id = peer(h);
+            const key = (h.dpop && id) || createHash("sha256").update(h.authorization).digest("hex");
+            const observe = profiles.get(key) || phoneProfile(align);
             profiles.delete(key);
             profiles.set(key, observe);
             if (profiles.size > 8) profiles.delete(profiles.keys().next().value);
-            const data = await observe(body, json, () => released, receivedAt);
+            const job = observe(body, json, () => released, receivedAt);
+            chat.track(id, job);
+            const data = await job;
             if (data && enabled()) {
-              publish(data);
+              // A paired socket binds its own record. Avoid leaving an unclaimed
+              // fallback that identical text in a different thread could pick up.
+              if (!chat.active(id)) {
+                const { digest, note, estimates } = data;
+                publish({ digest, note, estimates, source: { device: "Mobile", microphone: "unknown" } });
+              }
               measured++;
             }
           } catch { /* a failed measurement cannot change a successful transcription */ }
@@ -96,6 +149,33 @@ function relay(enabled, publish, upstream = 3773) {
     });
     req.pipe(outgoing);
   });
+  attachChat(server, upstream, headers, chat);
+  return server;
+}
+
+// The relay already has private pipes to its parent. No additional listener or token.
+function phoneTiming(input, output) {
+  const waiting = new Map();
+  let sequence = 0;
+  const lines = require("node:readline").createInterface({ input });
+  lines.on("line", line => {
+    try {
+      const { align, words } = JSON.parse(line);
+      waiting.get(align)?.(words);
+    } catch { /* optional timing */ }
+  });
+  return (raw, windows) => new Promise(resolve => {
+    if (waiting.size >= 2 || output.writableNeedDrain) return resolve([]);
+    const align = ++sequence;
+    function finish(words) {
+      clearTimeout(timer);
+      waiting.delete(align);
+      resolve(words);
+    }
+    const timer = setTimeout(finish, 10000).unref();
+    waiting.set(align, finish);
+    output.write(JSON.stringify({ align, raw, windows }) + "\n");
+  });
 }
 
 if (require.main === module) {
@@ -105,9 +185,10 @@ if (require.main === module) {
       return state.enabled !== false && state.mods?.["voice-cues"] === true && state.mods?.["phone-relay"] === true;
     } catch { return false; }
   }
-  const server = relay(enabled, data => process.stdout.write(JSON.stringify(data) + "\n"));
+  const server = relay(enabled, data => process.stdout.write(JSON.stringify(data) + "\n"),
+    3773, phoneTiming(process.stdin, process.stdout));
   server.listen(47614, HOST);
   process.stdin.on("end", () => server.close(() => process.exit(0))).resume();
 }
 
-module.exports = { relay, PATH };
+module.exports = { relay, PATH, HISTORY, phoneTiming };

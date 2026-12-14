@@ -20,7 +20,9 @@ const basic = analyze(audio);
 const clean = analysis.describe(basic);
 assert.equal(clean.usable, true);
 assert.ok(Math.abs(basic.hz - 125) < 15);
-assert.match(clean.note, /150 wpm.*pause 0.8s at 2.4s.*possible emphasis at 1.[123]s.*rising finish/);
+assert.match(clean.note, /150 wpm.*pause 0.8s at 2.4s.*rising finish/);
+assert.ok(basic.accents.length);
+assert.doesNotMatch(clean.note, /emphasis/);
 assert.match(analysis.describe(analyze(utterance({ ending: -1 }))).note, /falling finish/);
 assert.equal(analysis.describe(analyze(utterance({ gain: 0.1 }))).note, clean.note);
 assert.equal(analyze(audio.subarray(0, 49000), 13).wpm, null);
@@ -70,10 +72,10 @@ const context = {
   timings: [{ word: "check", start: 1.4, end: 2.0, conf: 0.99 },
     { word: "this", start: 2, end: 2.5, conf: 0.95 }]
 };
-assert.match(analysis.describe(basic, [], context).note, /on “check”/);
+assert.match(analysis.describe(basic, [], context).note, /on “check” in “check this”/);
 for (const override of [{ raw: "check check this" }, { cleaned: "Review this." },
   { timings: [{ ...context.timings[0], conf: 0.5 }, context.timings[1]] }]) {
-  assert.doesNotMatch(analysis.describe(basic, [], { ...context, ...override }).note, /on “check”/);
+  assert.doesNotMatch(analysis.describe(basic, [], { ...context, ...override }).note, /emphasis/);
 }
 const vector = analysis.features(basic);
 assert.equal(vector.length, 12);
@@ -93,41 +95,50 @@ assert.doesNotMatch(analysis.describe(example, neutral.concat(tagged.slice(1))).
 assert.match(analysis.describe(example, neutral.concat(tagged)).note, /resembles self-tagged emphatic examples, uncertain/);
 assert.doesNotMatch(analysis.describe(example, neutral.concat(tagged, { point: example.point, label: "Neutral" })).note, /self-tagged/);
 
-function page(ownerKey = "draft", activeOwner = ownerKey, storageUnavailable = false, client) {
+function page(ownerKey = "draft", activeOwner = ownerKey, storageUnavailable = false, client, persistentDraft = {}) {
   const commits = [], raw = [], saved = new Map();
   const storage = {
     setItem(key, value) { if (storageUnavailable) throw Error(); saved.set(key, value); },
     getItem(key) { if (storageUnavailable) throw Error(); return saved.get(key); },
   };
   const dependencies = {
-    postProcess: text => { raw.push(text); return "Clean text."; },
+    postProcess: text => { raw.push(text); return client?.cleaned || "Clean text."; },
     commitDraft: (text, selection) => { commits.push({ text, selection }); },
   };
   const original = { ...dependencies };
   const controller = {
     dependencies, currentState: { phase: "preparing" }, operationToken: 1,
-    transcriptionAbortController: new AbortController(), capturedDraft: { ownerKey },
+    transcriptionAbortController: new AbortController(), capturedDraft: { ownerKey: activeOwner },
   };
   const session = { ownerKey: activeOwner, controller, state: controller.currentState };
-  const ref = { current: { session, input: { ownerKey, persistentDraft: {} } } };
+  const ref = { current: { session, input: { ownerKey, persistentDraft } } };
   const form = { __reactFiber$test: { return: { memoizedState: { memoizedState: ref } } } };
-  const document = { querySelectorAll: () => [form] };
+  const document = { querySelectorAll: s => s.includes("data-message-role") ? client.rows : [form] };
   const window = { AudioWorkletNode: class { port = new EventTarget(); } };
   if (client) {
     Object.assign(window, client.window);
     Object.assign(document, client.document);
   }
   vm.runInNewContext(code, { window, document, localStorage: storage, Float32Array, console, ...client?.globals });
-  function capture(name = "t3-pcm-capture", options = {}) {
-    const { port } = new window.AudioWorkletNode({}, name, options);
+  function capture(name = "t3-pcm-capture", options = {}, track, deferAudio = false) {
+    if (controller.transcriptionAbortController.signal.aborted) {
+      controller.transcriptionAbortController = new AbortController();
+      controller.operationToken++;
+    }
+    const node = new window.AudioWorkletNode({}, name, options);
+    if (track) assert.equal(new window.MediaStreamAudioSourceNode(track).connect(node), node);
+    const { port } = node;
     const send = data => port.dispatchEvent(Object.assign(new Event("message"), { data }));
-    send(0.82);
-    for (let i = 0; i < audio.length; i += 8000) send(audio.slice(i, i + 8000));
-    send("stopped");
+    function record() {
+      send(0.82);
+      for (let i = 0; i < audio.length; i += 8000) send(audio.slice(i, i + 8000));
+      send("stopped");
+    }
+    if (deferAudio) return record;
+    record();
   }
-  function finish(text, cursor) {
-    const rawText = "Here are fifteen words used to test a recording before the cleanup removes most words.";
-    const cleaned = dependencies.postProcess(rawText, { draft: { ownerKey } });
+  function finish(text, cursor, rawText = "Here are fifteen words used to test a recording before the cleanup removes most words.") {
+    const cleaned = dependencies.postProcess(rawText, { draft: { ownerKey: activeOwner } });
     assert.equal(raw.at(-1), rawText);
     const draft = text ?? cleaned;
     const start = cursor ?? draft.length;
@@ -150,7 +161,8 @@ const [stored] = JSON.parse([...p.saved.values()][0]);
 const { start, end, offset, ...metrics } = stored.detail;
 assert.equal(end - start, 7000);
 assert.equal(offset, new Date(start).getTimezoneOffset());
-assert.deepEqual({ ...stored, detail: metrics }, { point: basic.point, detail: basic.detail, label: null });
+assert.deepEqual({ ...stored, detail: metrics }, { point: basic.point, detail: basic.detail, label: null,
+  source: { device: "Browser", microphone: "unknown" } });
 for (const mode of ["cancel", "different owner", "later operation", "meter", "other processor", "command", "question", "non-chat"]) {
   const q = mode === "question" ? page("thread:question-answer") :
     mode === "non-chat" ? page("thread", "comment") : page();
@@ -172,39 +184,84 @@ assert.equal(unavailable.saved.size, 0);
 async function hiddenDelivery() {
   const { webcrypto, createHash } = require("node:crypto");
   const events = {}, sent = Promise.withResolvers(), rendered = [];
-  let inspect;
-  const row = { dataset: { messageId: "test-message" } };
-  const body = { isConnected: true, closest: () => row, getBoundingClientRect: () => ({ top: 100, right: 400 }) };
-  const event = { target: { closest: s => s === ".user-message-markdown" ? body : null } };
+  let observe, focused, lookup, pending;
+  const lookups = [];
+  function element() {
+    return {
+      style: {}, attrs: {}, children: [], isConnected: true, offsetWidth: 310,
+      setAttribute(k, v) { this.attrs[k] = v; },
+      addEventListener(name, fn) { this[name] = fn; },
+      append(...nodes) { for (const n of nodes) { n.parentElement = this; this.children.push(n); } },
+      contains(t) { return this === t || this.children.some(c => c.contains(t)); },
+      remove() { this.isConnected = false; this.parentElement.children.splice(this.parentElement.children.indexOf(this), 1); },
+      focus() { focused = this; },
+      getBoundingClientRect: () => ({ top: 100, bottom: 124, right: 400 })
+    };
+  }
+  function message(messageId, voice) {
+    const row = { dataset: { messageId }, voice, closest: () => row,
+      querySelector: s => s.includes("voice-cues/") && row.voice ? {} : null,
+      querySelectorAll: s => s.includes("tabular-nums") ? row.bars : [] };
+    row.bars = [element(), element()];
+    for (const bar of row.bars) {
+      bar.querySelector = s => s.includes("data-voice-button") ? bar.children[0] : { className: "native" };
+    }
+    return row;
+  }
+  const row = message("test-message", true), typed = message("typed", false);
+  const body = element();
+  body.children = rendered;
+  const click = b => b.click({ preventDefault() {}, stopPropagation() {} });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  let verify, finishAlignment;
+  const actions = [];
   class Socket {
+    readyState = 1;
+    bufferedAmount = 0;
     constructor(url) {
       this.url = url;
       if (!url.includes("/ws?")) queueMicrotask(() => this.onopen());
     }
     send(input) {
       if (input === "private-test") return;
+      if (ArrayBuffer.isView(input)) return;
+      if (input === "stop") return actions.push(input);
       const request = JSON.parse(input);
       if (request._tag === "Request") return request.payload;
-      if (request.action === "capture") this.onmessage({ data: '{"saving":false,"timing":false}' });
+      if (request.action === "capture") this.onmessage({ data: verify ?
+        '{"saving":true,"timing":true,"available":true,"align":true}' : '{"saving":false,"timing":false}' });
+      if (request.action === "align") {
+        actions.push("align");
+        const words = [{ word: "clean", start: 1.4, end: 2, conf: 1 },
+          { word: "text", start: 2, end: 2.4, conf: 1 }];
+        finishAlignment = () => {
+          this.onmessage({ data: JSON.stringify({ aligned: [{ i: request.peaks[0], words }] }) });
+          this.onmessage({ data: '{"saved":true}' });
+        };
+      }
+      if (request.action === "commit") actions.push(request.cleaned);
       if (request.action === "context.put") {
         sent.resolve(request);
         this.onmessage({ data: '{"ok":true}' });
       }
       if (request.action === "context.lookup") {
-        assert.deepEqual(request, { action: "context.lookup", message: "test-message" });
-        this.onmessage({ data: JSON.stringify({ note: clean.note }) });
+        lookups.push(request);
+        const reply = () => this.onmessage({ data: JSON.stringify(lookup) });
+        if (pending) pending.then(reply);
+        else reply();
       }
     }
     close() {}
   }
   const draft = page("env:thread", "env:thread", false, {
     globals: { WebSocket: Socket, crypto: webcrypto, TextEncoder, URL, location: { href: "t3code://app/chat" },
-      setTimeout: (callback, ms) => { if (ms === 350) inspect = callback; }, clearTimeout() {},
+      setTimeout() {}, clearTimeout() {},
+      MutationObserver: class { constructor(cb) { observe = cb; } observe() {} },
       innerWidth: 700, innerHeight: 500 },
-    window: { addEventListener() {}, WebSocket: Socket, crypto: webcrypto,
+    window: { addEventListener() {}, WebSocket: Socket, crypto: webcrypto, desktopBridge: {},
       __DAT3UZZO__: { port: 47613, token: "private-test" } },
-    document: { addEventListener: (key, fn) => { events[key] = fn; }, body: { append: tip => rendered.push(tip) },
-      createElement: () => ({ style: {}, setAttribute() {}, append() {}, remove() { rendered.pop(); } }) },
+    rows: [row, typed],
+    document: { addEventListener: (key, fn) => { events[key] = fn; }, body, createElement: element },
   });
   draft.capture();
   const text = "Typed part\r\nClean text.";
@@ -219,18 +276,176 @@ async function hiddenDelivery() {
   assert.doesNotMatch(wire.text, /median pitch|wpm|possible emphasis/);
   assert.equal(draft.commits[0].text, text);
   const request = await sent.promise;
-  assert.deepEqual(request, { action: "context.put", note: clean.note, thread: "thread",
-    digest: createHash("sha256").update(text.replace("\r\n", "\n")).digest("hex") });
-  events.pointerover(event);
-  await inspect();
+  assert.equal(request.digest, createHash("sha256").update(text.replace("\r\n", "\n")).digest("hex"));
+  assert.equal(request.thread, "thread");
+  assert.deepEqual(request.segments[0].estimates, cue.estimates);
+  assert.deepEqual(cue.source, { device: "Desktop", microphone: "unknown" });
+  assert.equal(cue.estimates.wordCount, 15);
+  assert.equal(cue.estimates.spokenMilliseconds, 6020);
+  assert.match(cue.estimates.recordedLocal, /^\d\d:\d\d:\d\d$/);
+  assert.doesNotMatch(JSON.stringify(request), /Typed part|Clean text/);
+  lookup = { note: clean.note, sentLocal: "09:15", scope: "dictated portion only",
+    segments: [{ ...cue, take: 1 }, { ...cue, take: 2, source: { device: "iPhone", microphone: "unknown" } }] };
+  assert.equal(events.pointerover, undefined, "hover must not inspect messages");
+  observe([{ target: row, addedNodes: [] }]);
+  assert.deepEqual(row.bars.map(b => b.children.length), [1, 1], "one button per grouped layout");
+  assert.deepEqual(typed.bars.map(b => b.children.length), [0, 0]);
+  const [button, second] = row.bars.map(b => b.children[0]);
+  assert.equal(button.className, "native");
+  assert.equal(button.attrs["aria-label"], "Voice details");
+  events.focusin?.({ target: button });
+  assert.equal(rendered.length, 0);
+  assert.deepEqual(lookups, []);
+  await click(button);
+  assert.deepEqual(lookups, [{ action: "context.lookup", message: "test-message" }]);
+  assert.equal(button.attrs["aria-expanded"], "true");
   assert.equal(rendered.length, 1);
-  events.keydown();
+  assert.match(rendered[0].children[1].textContent, /150 wpm combined[\s\S]*Take 1[\s\S]*Desktop[\s\S]*Take 2[\s\S]*iPhone/);
+  events.scroll({ target: rendered[0] });
+  assert.equal(rendered.length, 1);
+  events.keydown({ key: "ArrowDown" });
+  assert.equal(rendered.length, 1);
+  events.keydown({ key: "Escape", stopPropagation() {}, preventDefault() {} });
   assert.equal(rendered.length, 0);
-  events.pointerover(event);
-  const pending = inspect();
+  assert.equal(focused, button);
+  assert.equal(button.attrs["aria-expanded"], "false");
+  await click(button);
+  events.pointerdown({ target: button });
+  await click(button);
+  assert.equal(rendered.length, 0, "click again closes");
+  await click(second);
+  events.pointerdown({ target: body });
+  assert.equal(rendered.length, 0, "outside click closes");
+  const late = Promise.withResolvers();
+  pending = late.promise;
+  const first = click(button);
+  await flush();
+  pending = null;
+  const other = message("another-message", true);
+  observe([{ target: body, addedNodes: [{ querySelectorAll: () => [other] }] }]);
+  lookup = { note: clean.note.slice(0, -1) + " · possible emphasis at 3.1s (+7 dB)]" };
+  await click(other.bars[0].children[0]);
+  assert.deepEqual(lookups.at(-1), { action: "context.lookup", message: "another-message" });
+  const latest = rendered[0];
+  assert.match(latest.children[1].textContent, /150 wpm/);
+  assert.doesNotMatch(latest.children[1].textContent, /emphasis/i);
+  lookup = { note: "[Voice cues · stale]" };
+  late.resolve();
+  await first;
+  assert.equal(rendered.length, 1);
+  assert.equal(rendered[0], latest);
+  assert.doesNotMatch(latest.children[1].textContent, /stale/);
+  click(latest.children[0].children[1]);
+  assert.equal(rendered.length, 0);
+  lookup = {};
+  await click(button);
+  assert.match(rendered[0].children[1].textContent, /unavailable/);
+  events.scroll({ target: body });
+  assert.equal(rendered.length, 0);
+  const stale = click(button);
   row.dataset.messageId = "recycled";
-  await pending;
+  await stale;
   assert.equal(rendered.length, 0);
+  row.voice = false;
+  observe([{ target: row, addedNodes: [] }]);
+  assert.deepEqual(row.bars.map(b => b.children.length), [0, 0]);
+
+  verify = true;
+  const record = draft.capture(undefined, {}, null, true);
+  await flush();
+  record();
+  assert.equal(draft.finish(text, text.length, "Well, clean text.").text, text);
+  assert.deepEqual(actions, ["stop", "align", "Clean text."]);
+  finishAlignment();
+  await flush();
+  const refined = rpc.send(JSON.stringify({ _tag: "Request", tag: "orchestration.dispatchCommand",
+    payload: { type: "message.dispatch", threadId: "thread", messageId: "late", commandId: "late", text } }));
+  assert.match(refined.context.records[0].payload.measurements, /on “clean” in “clean text”/);
+  assert.doesNotMatch(refined.text, /emphasis/);
 }
-const watchdog = setTimeout(() => { throw Error("No hidden context received"); }, 5000);
-hiddenDelivery().finally(() => clearTimeout(watchdog));
+
+async function microphoneTakes() {
+  const { webcrypto } = require("node:crypto");
+  let now = new Date(2026, 0, 1, 10, 0, 7).getTime(), hashing;
+  class Socket { url = "ws://localhost/ws"; send(data) { return JSON.parse(data).payload; } }
+  class Input {
+    constructor(track) { this.mediaStream = { getAudioTracks: () => [track] }; }
+    connect(node) { return node; }
+  }
+  const client = {
+    globals: { URL, TextEncoder, setTimeout() {}, clearTimeout() {}, Date: class extends Date { static now() { return now; } },
+      crypto: { getRandomValues: a => webcrypto.getRandomValues(a),
+        subtle: { digest: (...args) => hashing = webcrypto.subtle.digest(...args) } } },
+    window: { MediaStreamAudioSourceNode: Input, WebSocket: Socket, desktopBridge: {} },
+  };
+  const draft = page("env:thread", "env:thread", false, client);
+  let text = "Pasted words. ".repeat(100);
+  // An uncalibrated first take must not change this mic's identity on the next one.
+  const sizes = [2, 20, 10, 11, 12, 14, 16, 18, 19, 16];
+  for (const [i, words] of sizes.entries()) {
+    const id = i === 1 || i === 8 ? "private-second" : "private-first";
+    draft.capture(undefined, {}, { getSettings: () => ({ deviceId: id }), label: "Private hardware" });
+    await hashing;
+    assert.ok(hashing);
+    await new Promise(resolve => setImmediate(resolve));
+    client.cleaned = "Take number " + i + ".";
+    text += client.cleaned;
+    assert.equal(draft.finish(text, text.length, "word ".repeat(words)).text, text);
+    text += "\nPasted extra text.\n";
+    now += 90000;
+  }
+  const wire = new Socket().send(JSON.stringify({ _tag: "Request", tag: "orchestration.dispatchCommand",
+    payload: { type: "message.dispatch", threadId: "thread", messageId: "msg", commandId: "send", text } }));
+  const payload = wire.context.records[0].payload, takes = payload.segments;
+  assert.deepEqual(takes.map(t => t.estimates.wordCount), sizes);
+  assert.deepEqual(takes.map(t => t.estimates.paceWpm), sizes.map(n => n < 4 ? null : Math.round(n * 60000 / 6020)));
+  assert.deepEqual(takes.slice(0, 3).map(t => t.estimates.recordedLocal), ["10:00:00", "10:01:30", "10:03:00"]);
+  assert.equal(payload.estimates, undefined);
+  for (const [i, take] of takes.entries()) {
+    assert.equal(text.slice(take.range.start, take.range.end), "Take number " + i + ".");
+    assert.match(take.source.microphone, /^Mic [A-F0-9]{6}$/);
+    assert.equal(take.estimates.recent?.count, i === 9 ? 6 : undefined);
+  }
+  assert.equal(takes[0].source.microphone, takes[2].source.microphone);
+  assert.notEqual(takes[0].source.microphone, takes[1].source.microphone);
+  assert.doesNotMatch(JSON.stringify(payload), /inputKey|private-|Private hardware|Pasted|word word/);
+  assert.doesNotMatch([...draft.saved.values()][0], /private-|Private hardware|Pasted|word word/);
+}
+// An answer draft and a quote comment share the chat form's voice session.
+function otherDrafts() {
+  const { webcrypto } = require("node:crypto");
+  class Socket { url = "ws://localhost/ws"; send(data) { return JSON.parse(data).payload; } }
+  const client = { globals: { URL, TextEncoder, crypto: webcrypto, setTimeout() {}, clearTimeout() {} },
+    window: { WebSocket: Socket, desktopBridge: {} } };
+  const dispatch = payload => new Socket().send(JSON.stringify({ _tag: "Request",
+    tag: "orchestration.dispatchCommand", payload: { threadId: "thread-1", commandId: "c", ...payload } }));
+  const owner = encodeURIComponent('"env"') + ":question-" + encodeURIComponent('"thread-1"') + "-" +
+    encodeURIComponent(JSON.stringify(["req-1", "q-1"]));
+  const answer = page(owner, owner, false, client, null);
+  answer.capture();
+  const text = answer.finish().text;
+  const reply = dispatch({ type: "runtime-request.respond", requestId: "req-1", answers: { "q-1": text } });
+  assert.match(reply.answers["q-1"],
+    /^Clean text\. \[Voice cues: Voice; ref=vc_[a-f0-9]{24}\]\n\n<t3_context version="1">/);
+  const persisted = page(owner, owner, false, client);
+  persisted.capture();
+  persisted.finish();
+  const plain = dispatch({ type: "runtime-request.respond", requestId: "req-1", commandId: "d",
+    answers: { "q-1": text } });
+  assert.equal(plain.answers["q-1"], text, "a thread draft never claims a question owner");
+
+  const cite = JSON.stringify(["citation", "env", "thread-1", "assistant:1", 4, 20]);
+  const comment = page("env:thread-1", cite, false, client);
+  comment.capture();
+  assert.equal(comment.finish().text, "Clean text.");
+  const link = "[Assistant quote](t3-citation://v1/env/thread-1/assistant%3A1?" +
+    new URLSearchParams({ text: "q", start: "4", end: "20", prefix: "", suffix: "", comment: "Clean text." }) + ")";
+  const sent = dispatch({ type: "message.dispatch", messageId: "m", commandId: "s", text: link });
+  assert.equal(sent.context.records[0].payload.measurements, clean.note);
+  assert.match(sent.context.records[0].payload.meaning, /comment on the Assistant quote/);
+  assert.equal(comment.saved.size, 1);
+}
+otherDrafts();
+
+const watchdog = setTimeout(() => { throw Error("No hidden context received"); }, 15000);
+hiddenDelivery().then(microphoneTakes).finally(() => clearTimeout(watchdog));

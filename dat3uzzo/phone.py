@@ -1,8 +1,9 @@
-"""Private T3 phone dictation. Route one existing Serve path through the local helper."""
+"""Private T3 phone dictation and chat context through the local helper."""
 from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import copy
 import json
@@ -13,19 +14,33 @@ import subprocess
 import time
 import urllib.request
 from pathlib import Path
+from importlib.util import find_spec
 
-from . import ui, voice_context
+from . import ui, voice_alignment, voice_context, voice_input, voice_store
 
 SWITCH = "phone-relay"
 PATH = "/api/voice/cloud/openai/transcribe"
 BASE = "http://127.0.0.1:47614"
 TARGET = {"Proxy": BASE + PATH}
+CHAT = "/ws"
+CHAT_TARGET = {"Proxy": BASE + CHAT}
+HISTORY = "/api/orchestration/threads/"
+HISTORY_TARGET = {"Proxy": BASE + HISTORY}
 FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 pid = None
 
 
 def configured():
     return ui.read_state()["mods"].get(SWITCH) is True
+
+
+def _align(data):
+    if not ui.active(ui.VOICE_CUES) or not configured() or not voice_input.available():
+        return []
+    if not voice_store.timing_enabled() or find_spec("pocketsphinx") is None:
+        return []
+    windows = [(w["i"], base64.b64decode(w["pcm"], validate=True)) for w in data["windows"]]
+    return voice_alignment.align(data["raw"], windows, model=voice_input._model())
 
 
 async def watch():
@@ -35,14 +50,22 @@ async def watch():
             worker = await asyncio.create_subprocess_exec(
                 shutil.which("node") or "node", str(Path(__file__).with_name("phone-relay.cjs")),
                 str(ui.state_file()), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL, limit=1024 * 1024,
                 creationflags=FLAGS | (subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0))
             pid = worker.pid
             try:
                 async for line in worker.stdout:
                     data = json.loads(line)
-                    if ui.active(ui.VOICE_CUES):
-                        voice_context.put(data)
+                    if "align" in data:
+                        try:
+                            words = await asyncio.get_running_loop().run_in_executor(voice_input._decoder, _align, data)
+                        except Exception:
+                            words = []
+                        worker.stdin.write((json.dumps({"align": data["align"], "words": words}) + "\n").encode())
+                        await worker.stdin.drain()
+                        del data, line, words
+                    elif ui.active(ui.VOICE_CUES):
+                        voice_context.put(data, from_relay=True)
             finally:
                 pid = None
                 worker.stdin.close()
@@ -72,32 +95,36 @@ def handlers(state):
     return hosts[0]["Handlers"]
 
 
-def check(state, on):
+def check(state, on, path=PATH):
     routes = handlers(state)
-    if PATH in routes and routes[PATH] != TARGET:
-        raise ValueError("Another service owns the dictation route.")
+    if path not in (PATH, CHAT, HISTORY):
+        raise ValueError("Unknown phone route.")
+    if path in routes and routes[path] != {"Proxy": BASE + path}:
+        raise ValueError("Another service owns the requested route.")
     if on and (routes.get("/") != {"Proxy": "http://127.0.0.1:3773"} or
                state.get("Foreground") or any(state.get("AllowFunnel", {}).values()) or
-               any(p != "/" and p != PATH and PATH.startswith(p.rstrip("/") + "/") for p in routes)):
+               any(p != "/" and p != path and (path.startswith(p.rstrip("/") + "/") or
+                   p.rstrip("/") == path.rstrip("/") or p.startswith(path.rstrip("/") + "/")) for p in routes)):
         raise ValueError("Expected a private T3 root on port 3773 without a conflicting route.")
-    return PATH in routes
+    return path in routes
 
 
-def route(on):
+def route(on, path=PATH):
     before = _serve("status", "--json")
-    if check(before, on) == on:
+    if check(before, on, path) == on:
         return
+    target = {"Proxy": BASE + path}
     expected = copy.deepcopy(before)
     routes = handlers(expected)
     if on:
-        routes[PATH] = TARGET
+        routes[path] = target
     else:
-        del routes[PATH]
-    args = ["--https=443", "--set-path=" + PATH]
-    _serve("--bg", *args, TARGET["Proxy"] if on else "off")
+        del routes[path]
+    args = ["--https=443", "--set-path=" + path]
+    _serve("--bg", *args, target["Proxy"] if on else "off")
     actual = _serve("status", "--json")
     if actual != expected:
-        if on and handlers(actual).get(PATH) == TARGET:
+        if on and handlers(actual).get(path) == target:
             _serve("--bg", *args, "off")
         raise ValueError("Serve configuration differed from the requested single path change.")
 
@@ -119,6 +146,11 @@ def listener():
 
 def disable():
     if configured():
+        routes = handlers(_serve("status", "--json"))
+        if routes.get(HISTORY) == HISTORY_TARGET:
+            route(False, HISTORY)
+        if routes.get(CHAT) == CHAT_TARGET:
+            route(False, CHAT)
         route(False)
         ui.set_mod(SWITCH, False)
 
@@ -126,18 +158,34 @@ def disable():
 def main():
     from .__main__ import cmd_restart
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("on", "off", "status"))
+    parser.add_argument("action", choices=("on", "off", "status", "chat-on", "chat-off", "history-on", "history-off"))
     action = parser.parse_args().action
     if action == "off":
         if configured():
             disable()
             if cmd_restart(None):
                 raise ValueError("Route removed. Helper restart failed.")
-    elif action == "on":
-        check(_serve("status", "--json"), True)
+    elif action == "history-on":
+        if (handlers(_serve("status", "--json")).get(CHAT) != CHAT_TARGET or
+                "historyPreviews" not in (listener() or {})):
+            raise ValueError("Enable the current chat relay before routing history.")
+        route(True, HISTORY)
+    elif action == "history-off":
+        route(False, HISTORY)
+    elif action == "chat-off":
+        if handlers(_serve("status", "--json")).get(HISTORY) == HISTORY_TARGET:
+            route(False, HISTORY)
+        route(False, CHAT)
+    elif action in ("on", "chat-on"):
+        before = _serve("status", "--json")
+        has_voice = check(before, True)
+        if action == "chat-on":
+            check(before, True, CHAT)
         if not shutil.which("node"):
             raise ValueError("Install Node.js before turning on the phone relay.")
-        if not configured() or not listener():
+        if not (Path(__file__).parent / "node_modules/ws/package.json").is_file():
+            raise ValueError("Run npm ci --prefix dat3uzzo --ignore-scripts first.")
+        if not configured() or "attached" not in (listener() or {}):
             ui.set_mod(SWITCH, True)
             if cmd_restart(None):
                 raise ValueError("Could not start the helper.")
@@ -145,15 +193,31 @@ def main():
                 if listener():
                     break
                 time.sleep(0.2)
-        if not listener():
+        if "attached" not in (listener() or {}):
             raise ValueError("Relay listener unavailable. Routing was left unchanged.")
         route(True)
+        if action == "chat-on":
+            try:
+                route(True, CHAT)
+            except (OSError, subprocess.SubprocessError, KeyError, ValueError):
+                if not has_voice:
+                    route(False)
+                raise
     state = listener()
-    routed = check(_serve("status", "--json"), False)
+    current = _serve("status", "--json")
+    routed = check(current, False)
+    chat = handlers(current).get(CHAT) == CHAT_TARGET
+    history = handlers(current).get(HISTORY) == HISTORY_TARGET
     print(json.dumps(dict(configured=configured(), routed=routed, listening=bool(state),
                           cues=ui.active(ui.VOICE_CUES), requests=(state or {}).get("requests", 0),
+                          chatRouted=chat, mobileConnections=(state or {}).get("mobileConnections", 0),
+                          historyRouted=history, historyPreviews=(state or {}).get("historyPreviews", 0),
+                          lastMobileDevice=(state or {}).get("lastMobileDevice"), takes=(state or {}).get("takes", 0),
+                          previews=(state or {}).get("previews", 0),
+                          attached=(state or {}).get("attached", 0),
                           measured=(state or {}).get("measured", 0))))
-    return int(routed != bool(state) or configured() != routed)
+    return int(routed != bool(state) or configured() != routed or (chat and "attached" not in (state or {}))
+               or (history and (not chat or "historyPreviews" not in (state or {}))))
 
 
 if __name__ == "__main__":

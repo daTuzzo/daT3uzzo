@@ -44,7 +44,8 @@ class VoiceCues(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_phone_audio(self):
-        subprocess.run(["node", "--test", str(Path(__file__).with_name("phone-audio.cjs"))], check=True)
+        subprocess.run(["node", "--test", str(Path(__file__).with_name("phone-audio.cjs")),
+                        str(Path(__file__).with_name("phone-preview.test.cjs"))], check=True)
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_delivery_and_personalization(self):
@@ -66,7 +67,8 @@ buffer.set(new Uint8Array(pcm.buffer), 1);
 const result = measure(buffer.subarray(1));
 const text = "Please check the status of the latest version and let me know what you find.";
 const { note, sample } = summarize(result, text, []);
-assert.match(note, /150 wpm.*pause 0.8s.*possible emphasis.*rising finish/);
+assert.match(note, /150 wpm.*pause 0.8s.*rising finish/);
+assert.doesNotMatch(note, /emphasis/, "the standalone worker has no word timings");
 assert.deepEqual(Object.keys(sample).sort(), ["detail", "point"]);
 assert.equal(measure(new Uint8Array(64000)), null);
 """, check=True)
