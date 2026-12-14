@@ -1,4 +1,5 @@
 """Exercise the capture boundary without accessing a screen, microphone or speaker."""
+import contextlib
 import json
 import math
 import shutil
@@ -7,7 +8,7 @@ import tempfile
 import unittest
 from array import array
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import urlsplit
 
 from dat3uzzo import config, screen_recorder as recorder, server, ui
@@ -95,6 +96,42 @@ class Recorder(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(ws.sent[0])["type"], "ready")
             self.assertEqual(len(ws.sent), 1 if last == "cancel" else 2)
             self.assertEqual(child.returncode, 1)
+            self.assertFalse(list(self.root.glob("clip-*")))
+
+    async def test_only_opted_in_loopback_reaches_the_transcriber(self):
+        ui.set_mod(ui.RECORDER, True)
+        mic_samples, system_samples = b"\x00\x10", b"\x00\x20"
+
+        @contextlib.contextmanager
+        def loopback(folder, start):
+            (folder / "System.pcm").write_bytes(system_samples)
+            yield
+
+        async def run(_exe, args):
+            path = Path(args[-1])
+            path.write_bytes(b"video")
+            if path.suffix == ".mp4" and mic:
+                self.assertEqual((path.parent / "Microphone.pcm").read_bytes(), mic_samples)
+            return Mock(returncode=None, wait=AsyncMock(return_value=0))
+
+        for mic, system, enabled in ((False, True, True), (True, True, True),
+                                     (True, False, True), (True, True, False), (False, True, None)):
+            request = dict(action="record", source="main", system=system, mic=mic)
+            if enabled is not None:
+                request["systemText"] = enabled
+            ws = Socket("test", json.dumps(request), *([mic_samples] if mic else []), "stop")
+            clock = Mock()
+            clock.monotonic.side_effect = range(20)
+            with (patch.object(recorder, "time", clock),
+                  patch.object(recorder, "sources", return_value={"display-1": "Main display"}),
+                  patch.object(shutil, "which", return_value="ffmpeg"),
+                  patch.object(recorder, "run_ffmpeg", run),
+                  patch.object(recorder, "system_track", loopback)):
+                await recorder.handler(ws, "test")
+            frames = [json.loads(data) if isinstance(data, str) else data for data in ws.sent]
+            self.assertEqual(frames[1:3], [{"type": "clip", "size": 5}, b"video"])
+            extra = [{"type": "system-pcm", "size": 2}, system_samples] if system and enabled else []
+            self.assertEqual(frames[3:], [*extra, {"type": "done"}])
             self.assertFalse(list(self.root.glob("clip-*")))
 
     @unittest.skipUnless(shutil.which("node"), "requires Node.js")

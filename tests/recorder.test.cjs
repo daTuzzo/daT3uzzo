@@ -65,3 +65,90 @@ test("video without dictation has no microphone track in its guide", () => {
     attachments: [{ ...msg.attachments[0], name }] }));
   assert.deepEqual(JSON.parse(sent).payload.context.records[1].payload.clips[0].audio, []);
 });
+
+test("only a matching, attached transcript travels with its system track", () => {
+  const sidecar = { ...file, mimeType: "text/plain", attachmentId: "pending-2", contextId: "file_2",
+    name: "System-audio-9876543210abcdef.txt" };
+  const attached = { id: sidecar.attachmentId, name: sidecar.name, type: "file", mimeType: sidecar.mimeType };
+  for (const [description, extra, linked] of [
+    ["present", attached, true], ["removed", null, false],
+    ["replaced", { ...attached, id: "other" }, false]
+  ]) {
+    const data = frame({ attachments: extra ? [...msg.attachments, extra] : msg.attachments,
+      context: { version: 1, records: [file, sidecar] } });
+    const out = JSON.parse(screenContext(data)).payload;
+    assert.equal(out.context.records.at(-1).payload.clips[0].systemTranscriptFile,
+      linked ? sidecar.name : undefined, description);
+    assert.ok(out.text.startsWith(text));
+  }
+});
+
+test("adding a system transcript leaves microphone timing and word count unchanged", () => {
+  function measure(withTranscript) {
+    class Socket {
+      url = "ws://localhost/ws";
+      send(data) { return screenContext(data) ?? data; }
+    }
+    const remember = vm.runInNewContext(voice + "\nvoiceDelivery()", {
+      window: { WebSocket: Socket }, URL, crypto: webcrypto, setTimeout() {}
+    });
+    const name = "System-audio-9876543210abcdef.txt";
+    const sidecar = { ...file, name, mimeType: "text/plain", attachmentId: "sidecar", contextId: "file_2" };
+    const data = frame(withTranscript ? {
+      text: text + " [" + name + "](t3-context://v1/file/file_2)",
+      attachments: [...msg.attachments, { id: "sidecar", name, type: "file", mimeType: sidecar.mimeType }],
+      context: { version: 1, records: [file, sidecar] }
+    } : {});
+    remember("env:t", spoken, "Measured microphone", { wordCount: 3, spokenMilliseconds: 1500, paceWpm: 120 });
+    const records = JSON.parse(new Socket().send(data)).payload.context.records;
+    return records.find(record => record.kind === "voice-cues").payload;
+  }
+  const combined = measure(true);
+  assert.equal(combined.estimates.paceWpm, 120);
+  assert.deepEqual(combined, measure(false));
+});
+
+test("system transcription uses the existing destination and leaves the mic session alone", async () => {
+  const { systemTranscript } = screenContext;
+  const key = { prepared: {}, grantId: "current" }, signal = new AbortController().signal;
+  const pcm = [Int16Array.of(-32768, 0).buffer, Int16Array.of(8192).buffer];
+  const events = [];
+  let fail = false, uri;
+  class Session {
+    constructor(key) { this.key = key; }
+    controller = { dependencies: {
+      getTranscriber: () => ({ prepare: async options => {
+        assert.equal(this.key, key);
+        assert.equal(options.signal, signal);
+        assert.equal(this.target.readContext().cleanup, false);
+        assert.equal(this.target.readContext().clientSettings.speechStreaming, false);
+        assert.equal(this.target.commitDraft, undefined);
+        events.push("prepare");
+        return { transcribe: async url => {
+          events.push("transcribe");
+          uri = url;
+          assert.deepEqual([...new Float32Array(await (await fetch(url)).arrayBuffer())], [-1, 0, 0.25]);
+          if (fail) throw new Error("unavailable");
+          return " Playback ";
+        } };
+      } }),
+      releaseRecording: () => events.push("release")
+    } };
+    dispose() { this.disposed = true; events.push("dispose"); }
+  }
+  const session = new Session(key);
+  const ref = { session, input: { ownerKey: "env:t" }, clientSettings: { speechStreaming: true } };
+  assert.equal(await systemTranscript(ref, [new ArrayBuffer(16)], signal, () => true), "");
+  await assert.rejects(systemTranscript(ref, pcm, signal, () => false));
+  assert.deepEqual(events, []);
+  assert.equal(await systemTranscript(ref, pcm, signal, () => true), "Playback");
+  assert.deepEqual(events, ["prepare", "release", "transcribe", "dispose"]);
+  await assert.rejects(fetch(uri));
+  fail = true;
+  await assert.rejects(systemTranscript(ref, pcm, signal, () => true), /unavailable/);
+  assert.equal(events.at(-1), "dispose");
+  await assert.rejects(fetch(uri));
+  assert.equal(session.disposed, undefined);
+  assert.equal(session.target, undefined);
+  assert.equal(ref.clientSettings.speechStreaming, true);
+});

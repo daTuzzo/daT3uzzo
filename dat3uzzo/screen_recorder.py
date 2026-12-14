@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -22,6 +23,7 @@ MAX_VIDEO = 42 * 1024 * 1024
 MAX_CLIP = 48 * 1024 * 1024
 RATE = 16000
 _busy = asyncio.Lock()
+_preview = asyncio.Lock()
 
 
 class CaptureError(Exception):
@@ -79,6 +81,53 @@ def target(choice: str, choices: dict[str, str]) -> str:
     if choice not in choices or kind not in ("window", "display") or not handle.isdecimal() or not int(handle):
         raise CaptureError("Source unavailable. Restore it or choose another source.")
     return ("hwnd=" if kind == "window" else "hmonitor=") + handle
+
+
+def app_details(choices):
+    try:
+        from .screen_preview import app_info
+    except (ImportError, AttributeError):
+        return {}
+    details = {}
+    for key in choices:
+        if key.startswith("window-"):
+            with contextlib.suppress(OSError, ValueError):
+                details[key] = app_info(key)
+    return details
+
+
+async def previews(ws, ids):
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= 6 or
+            not all(isinstance(key, str) for key in ids) or _busy.locked()):
+        return
+    async with _preview:
+        choices = await asyncio.to_thread(sources, any(key.startswith("window-") for key in ids))
+        keys = [key for key in dict.fromkeys(ids) if key in choices]
+        if not keys or _busy.locked() or ws.close_code is not None or not ui.active(ui.RECORDER):
+            return
+        worker = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "dat3uzzo.screen_preview", *keys, cwd=config.PROJECT_ROOT,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            limit=512 * 1024, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        closed = asyncio.create_task(ws.wait_closed())
+        try:
+            async with asyncio.timeout(3):
+                for _ in keys:
+                    read = asyncio.create_task(worker.stdout.readline())
+                    try:
+                        await asyncio.wait((read, closed), return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        if not read.done():
+                            read.cancel()
+                    if closed.done() or _busy.locked() or not ui.active(ui.RECORDER):
+                        break
+                    line = read.result()
+                    if not line:
+                        break
+                    await ws.send(line.decode("ascii"))
+        finally:
+            closed.cancel()
+            await terminate(worker)
 
 
 def capture_args(source: str, path: Path) -> list[str]:
@@ -157,7 +206,7 @@ async def terminate(process):
     await process.wait()
 
 
-async def record(ws, folder: Path, choice: str, mic: bool, system: bool):
+async def record(ws, folder: Path, choice: str, mic: bool, system: bool, system_text: bool = False):
     exe = shutil.which("ffmpeg")
     if not exe:
         raise CaptureError("Install FFmpeg with gfxcapture and restart the helper.")
@@ -226,6 +275,15 @@ async def record(ws, folder: Path, choice: str, mic: bool, system: bool):
     with clip.open("rb") as file:
         while chunk := file.read(256 * 1024):
             await ws.send(chunk)
+    if system and system_text:
+        # Send only the isolated loopback samples. The browser owns T3's transcription grant.
+        path = folder / "System.pcm"
+        size = min(path.stat().st_size, int(duration * RATE) * 2, LIMIT * RATE * 2)
+        await ws.send(json.dumps({"type": "system-pcm", "size": size}))
+        with path.open("rb") as file:
+            while size > 0 and (chunk := file.read(min(256 * 1024, size))):
+                await ws.send(chunk)
+                size -= len(chunk)
     await ws.send('{"type":"done"}')
 
 
@@ -238,7 +296,14 @@ async def handler(ws, token: str):
         if not isinstance(msg, dict) or not ui.active(ui.RECORDER):
             return
         if msg.get("action") == "sources":
-            await ws.send(json.dumps({"sources": await asyncio.to_thread(sources, True)}))
+            choices = await asyncio.to_thread(sources, True)
+            result = {"sources": choices}
+            if msg.get("details") is True:
+                result["apps"] = await asyncio.to_thread(app_details, choices)
+            await ws.send(json.dumps(result))
+            return
+        if msg.get("action") == "previews":
+            await previews(ws, msg.get("ids"))
             return
         if msg.get("action") != "record" or not isinstance(msg.get("source"), str):
             return
@@ -246,7 +311,8 @@ async def handler(ws, token: str):
             raise CaptureError("A recording is already running.")
         async with _busy:
             with tempfile.TemporaryDirectory(dir=config.data_dir(), prefix="clip-") as tmp:
-                await record(ws, Path(tmp), msg["source"], msg.get("mic") is True, msg.get("system") is True)
+                await record(ws, Path(tmp), msg["source"], msg.get("mic") is True,
+                             msg.get("system") is True, msg.get("systemText") is True)
     except ConnectionClosed:
         return
     except Exception as exc:

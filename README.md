@@ -77,15 +77,21 @@ To check it, dictate a sentence, paste a paragraph and dictate again. Send the m
 
 On Windows, run `ffmpeg -h filter=gfxcapture`. Use a build with `hwnd`, `hmonitor` and the libx264 encoder on the helper's PATH. Restart the helper after updating it. Enable **Settings > General > daT3uzzo > Screen recorder** and reload T3. The controls work on the local desktop and localhost, in a chat that accepts file attachments.
 
-Click the camera next to Attach to record the main display. Use the arrow to pick another display or a visible application window. The microphone uses T3's usual dictation settings, including its transcription destination. Turn it off for silent capture. With **Voice cues** enabled, the same microphone samples supply the measurements.
+Click the camera next to Attach to record the main display. Open the arrow for **Monitors** or **Apps**. Pick a thumbnail to swap it with the large preview. The chevron beside the thumbnails opens a searchable list of the remaining sources. Selection order lasts while the composer stays mounted. If a window closes, choose a new source.
+
+The picker uses T3's theme, glass and scrollbar. Install the Windows dependencies in `requirements.txt` for Pillow previews. Opening the picker or changing sources requests local stills for up to six visible choices. Closing it clears the images. A window that blocks previews may show its icon instead.
+
+**Microphone and dictation** uses T3 Voice to put your words in the draft. Only this input contributes to Voice cues and words per minute. Turn it off to record without dictation.
 
 **System audio** starts off. It records all apps on the default Windows output, even during single-window capture. The MP4 keeps microphone and system sound on separate audio tracks. Players may play only the first track. Sound from speakers can still reach a physical microphone.
+
+**Transcribe system audio** appears when System audio is on. It starts off. Enabling it sends the separate playback track to the transcription destination configured in T3 Voice when you stop. Cloud destinations may charge for this additional request. The transcript appears as a separate `System-audio-….txt` attachment, labeled as quoted playback. The recording note references the transcript only while both files remain attached. If transcription fails or returns no speech, you can still send the video.
 
 Click Stop to add the clip to the draft, or use the cross to discard it. Review before sending. Recording stops automatically just before five minutes. Switching drafts during capture discards the video. The helper removes its temporary files when the session ends. T3 can store or upload staged attachments to the selected environment.
 
 The recorder uses Windows Graphics Capture through [FFmpeg](https://ffmpeg.org/ffmpeg-filters.html#gfxcapture) and the existing audio library. It leaves SnapShot and its shortcut alone. T3 includes local frame inspection guidance with the attached clip. A provider needs file and image access to follow it.
 
-To check it, record a short window demonstration, stop, and open the MP4 preview in the draft before sending.
+To check it, select **Apps**, record a short demonstration with both audio switches and transcription enabled, then stop. Review the MP4, the system transcript and your dictated words in the draft before sending.
 
 ### Sidebar peek
 

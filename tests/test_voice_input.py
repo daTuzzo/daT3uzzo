@@ -182,6 +182,18 @@ class DictationConnection(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(groups["segments"][2]["source"], {"device": "iPhone", "microphone": "unknown"})
         self.assertNotIn("exclude", json.dumps(groups))
         self.assertNotIn(text, json.dumps(groups))
+        # The recorder adds its reference after the voice links when the draft is sent.
+        recording = "sr_0123456789abcdef"
+        records.append({"kind": "screen-recording", "contextId": recording, "payload": {}})
+        payload["text"] += f"\n\n[Recording](t3-context://v1/screen-recording/{recording})"
+        for mid, suffix in (("clip", ""), ("edited-clip", " more text")):
+            db.execute("INSERT INTO orchestration_v2_projection_messages VALUES(?,?,?,?,?)",
+                       ("one", mid, datetime.now(timezone.utc).isoformat(), "user",
+                        json.dumps(dict(payload, text=payload["text"] + suffix))))
+        db.commit()
+        clip = await send({"action": "context.lookup", "message": "clip"})
+        self.assertEqual(clip.get("segments"), groups["segments"])
+        self.assertIsNone(voice_context.lookup(message="edited-clip"))
         self.assertEqual(voice_store.control({"action": "status"})["count"], 0)
 
     async def capture(self):

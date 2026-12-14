@@ -141,12 +141,18 @@ def lookup(*, thread=None, message=None, with_time=False, detailed=False):
 
         data = json.loads(payload)
         text = data["text"].strip().replace("\r\n", "\n").replace("\r", "\n")
+        # A recorder link can follow the voice links. Keep the original text for digest matching.
+        tail = text
+        clip = re.search(r"\n\n\[Recording\]\(t3-context://v1/screen-recording/(sr_[a-f0-9]{16})\)$", text)
+        if clip and any(r.get("kind") == "screen-recording" and r.get("contextId") == clip[1]
+                        for r in data["context"]["records"]):
+            tail = text[:clip.start()].rstrip()
         refs = []
-        while ref := re.search(r"\[Voice\]\(t3-context://v1/voice-cues/(vc_[a-f0-9]{24})\)$", text):
+        while ref := re.search(r"\[Voice\]\(t3-context://v1/voice-cues/(vc_[a-f0-9]{24})\)$", tail):
             refs.append(ref[1])
             if len(refs) > 128:
                 return None
-            text = text[:ref.start()].rstrip()
+            tail = tail[:ref.start()].rstrip()
         if refs:
             records = {r["contextId"]: r["payload"] for r in data["context"]["records"]
                        if r.get("kind") == "voice-cues"}
