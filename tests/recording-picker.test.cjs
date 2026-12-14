@@ -9,6 +9,23 @@ test("the results use the model picker's scrollbar and leave thumb styling to th
   assert.doesNotMatch(script, /scrollbar-(?:width|color)\s*:|::-webkit-scrollbar-thumb/);
 });
 
+test("system transcription enables playback and remembers both preferences while muted", () => {
+  const { audio, toggle } = recordingSources.recordingAudio();
+  const check = (system, systemText) => assert.deepEqual({ ...audio }, { mic: true, system, systemText });
+  check(false, false);
+  toggle("systemText");
+  check(true, true);
+  toggle("system");
+  check(false, false);
+  toggle("system");
+  check(true, true);
+  toggle("systemText");
+  check(true, false);
+  toggle("system");
+  toggle("system");
+  check(true, false);
+});
+
 function fixture() {
   const sources = recordingSources();
   const labels = new Map([["main", "Main display"], ["display-2", "Left"], ["window-1-5", "Current thread"]]);

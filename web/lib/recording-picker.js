@@ -45,6 +45,7 @@ const pickerCSS = `
 .dt-rec-picker .rp-audio{border-top:1px solid var(--edge);margin-top:1px;padding-top:5px;margin-bottom:-6px}
 .dt-rec-picker .rp-audio button{padding:8px 4px;gap:10px;width:100%;font-weight:500}
 .dt-rec-picker .rp-audio svg{color:var(--dim)}
+.dt-rec-picker [data-audio=system][aria-checked=false]+button:not(:hover,:focus-visible){color:var(--dim)}
 .dt-rec-picker .rp-switch{width:29px;height:17px;border-radius:12px;padding:2px;flex:none;margin-left:auto;background:color-mix(in srgb,currentColor 25%,var(--popover))}
 .dt-rec-picker .rp-switch:before{content:'';display:block;width:13px;height:13px;border-radius:50%;background:var(--popover)}
 .dt-rec-picker [aria-checked=true] .rp-switch{background:var(--primary)}
@@ -114,10 +115,23 @@ function recordingSources() {
   };
 }
 
+function recordingAudio() {
+  let transcribe = false;
+  const audio = { mic: true, system: false, get systemText() { return this.system && transcribe; } };
+  function toggle(key) {
+    if (key === "systemText") {
+      // The visible switch is off while playback is muted. Clicking it enables both.
+      transcribe = !audio.systemText;
+      if (transcribe) audio.system = true;
+    } else audio[key] = !audio[key];
+  }
+  return { audio, toggle };
+}
+
 function recordingPicker(bar, connect, isBusy) {
   const { menu, record } = bar;
   const state = recordingSources();
-  const audio = { mic: true, system: false, systemText: false };
+  const { audio, toggle } = recordingAudio();
   let selectedName = "Main display";
   function hint() {
     bar.hint = "Record " + selectedName + (audio.mic ? " with dictation" : "") +
@@ -152,8 +166,8 @@ function recordingPicker(bar, connect, isBusy) {
           '<button type="button" role="switch" data-audio="mic" title="Uses T3 dictation and adds your words to the draft">' +
             pickerIcon("microphone") + 'Microphone and dictation<span class="rp-switch"></span></button>' +
           '<button type="button" role="switch" data-audio="system" title="Records all apps on the default output as a separate track">' +
-            pickerIcon("speaker") + 'System audio<small hidden>All apps</small><span class="rp-switch"></span></button>' +
-          '<button type="button" role="switch" data-audio="systemText" hidden title="Send system sound to your T3 transcription destination and attach a separate text file">' +
+            pickerIcon("speaker") + 'System audio<small>All apps</small><span class="rp-switch"></span></button>' +
+          '<button type="button" role="switch" data-audio="systemText" title="Enable system audio and send playback to your T3 transcription destination for a separate text file">' +
             pickerIcon("text") + 'Transcribe system audio<small>Via T3 Voice</small><span class="rp-switch"></span></button>' +
         '</div>' +
       '</div>' +
@@ -272,10 +286,8 @@ function recordingPicker(bar, connect, isBusy) {
       if (focus) (open ? search : get(".rp-more"))?.focus({ preventScroll: true });
     }
     function showAudio() {
-      for (const toggle of picker.querySelectorAll("[data-audio]"))
-        toggle.setAttribute("aria-checked", String(audio[toggle.dataset.audio]));
-      get("[data-audio=system] small").hidden = !audio.system;
-      get("[data-audio=systemText]").hidden = !audio.system;
+      for (const button of picker.querySelectorAll("[data-audio]"))
+        button.setAttribute("aria-checked", String(audio[button.dataset.audio]));
     }
     function paint() {
       const current = state.current;
@@ -353,8 +365,7 @@ function recordingPicker(bar, connect, isBusy) {
       if (!el || !event.isTrusted) return;
       const { audio: key, mode, pick } = el.dataset;
       if (key) {
-        audio[key] = !audio[key];
-        if (!audio.system) audio.systemText = false;
+        toggle(key);
         showAudio();
         hint();
       } else if (mode && state.mode !== mode) {
@@ -400,4 +411,7 @@ function recordingPicker(bar, connect, isBusy) {
   };
 }
 
-if (typeof window === "undefined" && typeof module === "object") module.exports = recordingSources;
+if (typeof window === "undefined" && typeof module === "object") {
+  module.exports = recordingSources;
+  module.exports.recordingAudio = recordingAudio;
+}

@@ -85,7 +85,9 @@ The picker uses T3's theme, glass and scrollbar. Install the Windows dependencie
 
 **System audio** starts off. It records all apps on the default Windows output, even during single-window capture. The MP4 keeps microphone and system sound on separate audio tracks. Players may play only the first track. Sound from speakers can still reach a physical microphone.
 
-**Transcribe system audio** appears when System audio is on. It starts off. Enabling it sends the separate playback track to the transcription destination configured in T3 Voice when you stop. Cloud destinations may charge for this additional request. The transcript appears as a separate `System-audio-….txt` attachment, labeled as quoted playback. The recording note references the transcript only while both files remain attached. If transcription fails or returns no speech, you can still send the video.
+**Transcribe system audio** starts off. Click it to enable both system audio and transcription. Turning off System audio pauses transcription. Turning it back on restores your last transcription choice while the composer stays mounted.
+
+With transcription enabled, T3 sends the separate playback track to the transcription destination configured in T3 Voice when you stop. Cloud destinations may charge for this additional request. The transcript appears as a separate `System-audio-….txt` attachment, labeled as quoted playback. The recording note references the transcript only while both files remain attached. If transcription fails or returns no speech, you can still send the video.
 
 Click Stop to add the clip to the draft, or use the cross to discard it. Review before sending. Recording stops automatically just before five minutes. Switching drafts during capture discards the video. The helper removes its temporary files when the session ends. T3 can store or upload staged attachments to the selected environment.
 
