@@ -26,6 +26,15 @@ test("system transcription enables playback and remembers both preferences while
   check(true, false);
 });
 
+test("a missing loopback input disables both playback options and leaves dictation usable", () => {
+  const { audio, toggle } = recordingSources.recordingAudio(false);
+  toggle("system");
+  toggle("systemText");
+  assert.deepEqual({ ...audio }, { mic: true, system: false, systemText: false });
+  toggle("mic");
+  assert.equal(audio.mic, false);
+});
+
 function fixture() {
   const sources = recordingSources();
   const labels = new Map([["main", "Main display"], ["display-2", "Left"], ["window-1-5", "Current thread"]]);

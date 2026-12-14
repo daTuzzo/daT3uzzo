@@ -44,20 +44,25 @@ def one_block(text: str, pattern: re.Pattern, first: str, rest=lambda m: "") -> 
     return pattern.sub(swap, text)
 
 
-def loader_block(port: int, token: str) -> str:
+def loader_script(port: int, token: str) -> str:
     # The desktop window's Content-Security-Policy allows inline scripts and http: connections, but
     # no script files from other origins. So the loader fetches the script text and runs it inline.
     # If the helper is down, the fetch fails quietly and T3 Code works as before.
     # The helper can start after T3 Code (at logon it often does), so a failed fetch retries:
     # after 2, 4, 8, 16 s, then every 30 s, for about 20 minutes.
     return (
-        f"{START}<script>(function(){{window.__DAT3UZZO__={{port:{port},token:\"{token}\"}};var n=0;"
+        f"(function(){{window.__DAT3UZZO__={{port:{port},token:\"{token}\"}};var n=0;"
         f"function go(){{fetch(\"http://127.0.0.1:{port}/dat3uzzo.js\",{{cache:\"no-store\"}})"
         f".then(function(r){{if(!r.ok)throw 0;return r.text()}}).then(function(c){{"
         f"var s=document.createElement(\"script\");s.textContent=c;document.head.appendChild(s)}})"
         f".catch(function(){{if(++n<44)setTimeout(go,Math.min(2000*Math.pow(2,n-1),30000))}})}}"
-        f"try{{go()}}catch(e){{}}}})();</script>{END}"
+        f"try{{go()}}catch(e){{}}}})();"
     )
+
+
+def loader_block(port: int, token: str) -> str:
+    """The loader as the page patch puts it before </head>: one marked inline script."""
+    return f"{START}<script>{loader_script(port, token)}</script>{END}"
 
 
 def index_files(t3_home: Path) -> list[Path]:
@@ -133,13 +138,20 @@ def unpatch_all(t3_home: Path) -> dict[str, str]:
     return result
 
 
-async def watch(t3_home: Path, block: str, interval: float = 1.0, desktop_asars=None) -> None:
+async def watch(
+    t3_home: Path,
+    block: str,
+    interval: float = 1.0,
+    desktop_asars=None,
+    on_t3_update=None,
+) -> None:
     """Re-check every page whose size or mtime changed: the server's copies and the desktop app's
     archive. Cheap: a directory glob and a few stat calls per tick."""
     from . import desktop  # desktop imports this module
 
     find_asars = desktop_asars or desktop.find_asars
     seen: dict[Path, tuple[int, int]] = {}
+    initialized = False
     while True:
         try:
             for asar in find_asars():
@@ -155,6 +167,8 @@ async def watch(t3_home: Path, block: str, interval: float = 1.0, desktop_asars=
                     log.info("desktop %s: %s", asar.parent.parent.name, outcome)
                 if outcome.startswith("error: the archive is locked"):
                     continue  # the updater may still hold it; retry next tick
+                if outcome == "patched" and on_t3_update is not None:
+                    on_t3_update(f"T3 Code desktop ({asar.parent.parent.name}) updated")
                 st = asar.stat()
                 seen[asar] = (st.st_mtime_ns, st.st_size)
             for path in index_files(t3_home):
@@ -172,8 +186,11 @@ async def watch(t3_home: Path, block: str, interval: float = 1.0, desktop_asars=
                     continue
                 if outcome == "patched":
                     log.info("patched %s", path.parent.parent.name)
+                    if initialized and on_t3_update is not None:
+                        on_t3_update(f"T3 Code server ({path.parent.parent.name}) updated")
                 st = path.stat()
                 seen[path] = (st.st_mtime_ns, st.st_size)
+            initialized = True
         except Exception:  # never let the watcher die
             log.exception("watch tick failed")
         await asyncio.sleep(interval)

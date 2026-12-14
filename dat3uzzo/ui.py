@@ -37,7 +37,7 @@ _HEAD_BYTES = 4096
 
 # Helper-side add-ons, one line each: id -> (label, description). The only place they are declared.
 HELPER_MODS: dict[str, tuple[str, str]] = {
-    RECORDER: ("Screen recorder", "Attach a Windows display or window recording to a chat draft."),
+    RECORDER: ("Screen recorder", "Attach a display or window recording to a chat draft."),
     VOICE_CUES: ("Voice cues", "Local word timing and optional recording archive for chat dictation."),
     "t3-read-aloud": ("Read aloud (text to speech)",
                       "The /speak endpoint that turns a reply into speech, and /settings for voice keys."),
@@ -60,6 +60,14 @@ def client_statuses() -> dict[str, dict]:
         return client_patch.statuses()
     except Exception as e:  # noqa: BLE001 - Settings must always render
         return {"*": {"state": "failed", "text": f"The status is unreadable: {e}", "restart": False}}
+
+
+def frontend_summary() -> dict | None:
+    from . import frontend
+    try:
+        return frontend.ui_summary()
+    except Exception:  # noqa: BLE001 - Settings must always render
+        return None
 
 
 @dataclass(frozen=True)
@@ -224,7 +232,21 @@ def guarded(mod_id: str, code: str) -> str:
             f"{json.dumps(mod_id)}+' failed',e)}}}})();\n//# sourceURL=dat3uzzo/{quote(mod_id)}.js\n")
 
 
-def bundle(folder: Path | None = None, path: Path | None = None) -> bytes:
+_CAPTURE: tuple[float, object] | None = None
+
+
+def screen_capture() -> dict | None:
+    """The recorder's capture capabilities. They change rarely and can take subprocess probes on
+    macOS and Linux, so one result serves a minute of page loads."""
+    global _CAPTURE
+    from . import screen_recorder
+    now = time.monotonic()
+    if _CAPTURE is None or now - _CAPTURE[0] > 60:
+        _CAPTURE = (now, screen_recorder.capabilities())
+    return _CAPTURE[1]
+
+
+def bundle(folder: Path | None = None, path: Path | None = None, *, local: bool = True) -> bytes:
     """The control script, always, plus each enabled add-on when the master switch is on.
 
     The control script runs each add-on as its own <script> element, so an add-on that throws, or
@@ -247,6 +269,9 @@ def bundle(folder: Path | None = None, path: Path | None = None) -> bytes:
             except OSError:
                 continue
             load.append({"id": m.id, "code": guarded(m.id, code)})
-    data = view(mods, state) | {"root": str(config.PROJECT_ROOT), "load": load}
+    # A remote page uses its browser's share dialog. Do not query local devices for it.
+    probe = local and any(mod["id"] == RECORDER for mod in load)
+    data = view(mods, state) | {"root": str(config.PROJECT_ROOT), "frontend": frontend_summary(),
+                                "screenCapture": screen_capture() if probe else None, "load": load}
     head = "window.__T3UI__=" + json.dumps(data) + ";\n"
     return (head + CONTROL_SCRIPT.read_text(encoding="utf-8")).encode("utf-8")

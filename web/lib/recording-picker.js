@@ -14,10 +14,12 @@ const pickerCSS = `
 .dt-rec-picker [hidden]{display:none!important}
 .dt-rec-picker button,.dt-rec-picker input{appearance:none;min-height:0;color:inherit;font:inherit;border:0;background:none;margin:0;padding:0}
 .dt-rec-picker button{display:flex;align-items:center;cursor:pointer;text-align:left;border-radius:calc(var(--corner)*.7);gap:8px}
-.dt-rec-picker button:hover,.dt-rec-picker button:focus-visible{background:var(--accent);color:var(--accent-foreground)}
+.dt-rec-picker button:enabled:hover,.dt-rec-picker button:focus-visible{background:var(--accent);color:var(--accent-foreground)}
+.dt-rec-picker button:disabled{cursor:default;color:var(--dim);opacity:.65}
 .dt-rec-picker button:focus-visible{outline:2px solid var(--ring);outline-offset:-1px}
 .dt-rec-picker svg,.dt-rec-picker .rp-icon{width:16px;height:16px;flex:none}
 .dt-rec-picker .rp-main{width:min(328px,100vw - 16px);flex:none;display:flex;flex-direction:column;gap:10px;padding:12px;overflow:auto;overscroll-behavior:contain}
+.dt-rec-picker .rp-note{display:flex;align-items:center;gap:8px;color:var(--dim);font-size:12.5px;padding:2px 4px}
 .dt-rec-picker .rp-mode{flex:none;display:flex;gap:2px;padding:3px;background:color-mix(in srgb,currentColor 5%,transparent);border-radius:var(--corner)}
 .dt-rec-picker .rp-mode button{flex:1;height:30px;justify-content:center;color:var(--dim);font-weight:500;gap:7px}
 .dt-rec-picker .rp-mode button[aria-pressed=true]{color:inherit;background:var(--popover);box-shadow:0 0 0 1px var(--border),0 1px 3px var(--edge)}
@@ -115,10 +117,11 @@ function recordingSources() {
   };
 }
 
-function recordingAudio() {
+function recordingAudio(systemAvailable = true) {
   let transcribe = false;
   const audio = { mic: true, system: false, get systemText() { return this.system && transcribe; } };
   function toggle(key) {
+    if (!systemAvailable && key !== "mic") return;
     if (key === "systemText") {
       // The visible switch is off while playback is muted. Clicking it enables both.
       transcribe = !audio.systemText;
@@ -128,10 +131,73 @@ function recordingAudio() {
   return { audio, toggle };
 }
 
-function recordingPicker(bar, connect, isBusy) {
+// Browsers pick the source in their own share dialog, so this menu only holds the audio switches.
+function browserRecordingPicker(bar, isBusy) {
+  const { menu, record } = bar;
+  const { audio, toggle } = recordingAudio();
+  function hint() {
+    bar.hint = "Record a screen, window or tab" + (audio.mic ? " with dictation" : "") +
+      (audio.system ? " + shared audio" : "") + (audio.systemText ? " and transcript" : "");
+    record.ariaLabel = record.title = bar.hint;
+  }
+  hint();
+  const picker = document.createElement("div");
+  picker.className = "dt-rec-picker dropdown-glass shadow-[0_16px_40px_-18px_rgb(0_0_0/55%)] dark:shadow-[0_18px_44px_-18px_rgb(0_0_0/80%)]";
+  picker.popover = "auto";
+  picker.setAttribute("role", "dialog");
+  picker.setAttribute("aria-label", "Recording options");
+  menu.setAttribute("aria-haspopup", "dialog");
+  menu.popoverTargetElement = picker;
+  menu.popoverTargetAction = "toggle";
+  function paint() {
+    for (const button of picker.querySelectorAll("[data-audio]"))
+      button.setAttribute("aria-checked", String(audio[button.dataset.audio]));
+  }
+  menu.onclick = e => {
+    if (!e.isTrusted || isBusy()) return e.preventDefault();
+    if (!picker.isConnected) document.body.append(picker);
+    if (picker.matches(":popover-open")) return;
+    picker.innerHTML =
+      '<div class="rp-main">' +
+        '<div class="rp-note">' + pickerIcon("monitor") + 'Your browser asks which screen, window or tab to share.</div>' +
+        '<div class="rp-audio">' +
+          '<button type="button" role="switch" data-audio="mic" title="Uses T3 dictation and adds your words to the draft">' +
+            pickerIcon("microphone") + 'Microphone and dictation<span class="rp-switch"></span></button>' +
+          '<button type="button" role="switch" data-audio="system" title="Asks the browser to share the audio of the tab or screen, where it offers that">' +
+            pickerIcon("speaker") + 'Shared audio<small>Tab or system</small><span class="rp-switch"></span></button>' +
+          '<button type="button" role="switch" data-audio="systemText" title="Enable shared audio and send it to your T3 transcription destination for a separate text file">' +
+            pickerIcon("text") + 'Transcribe shared audio<small>Via T3 Voice</small><span class="rp-switch"></span></button>' +
+        '</div>' +
+      '</div>';
+    const anchor = bar.getBoundingClientRect();
+    picker.style.left = Math.max(6, Math.min(anchor.left, innerWidth - 336)) + "px";
+    picker.style.bottom = Math.max(6, innerHeight - anchor.top + 6) + "px";
+    paint();
+    menu.setAttribute("aria-expanded", "true");
+  };
+  picker.onclick = event => {
+    const key = event.target.closest("button")?.dataset.audio;
+    if (!key || !event.isTrusted) return;
+    toggle(key);
+    paint();
+    hint();
+  };
+  picker.onbeforetoggle = event => {
+    if (event.newState === "closed") menu.setAttribute("aria-expanded", "false");
+  };
+  return () => {
+    if (picker.matches(":popover-open")) picker.hidePopover();
+    return { source: "browser", ...audio };
+  };
+}
+
+function recordingPicker(bar, connect, isBusy, capture) {
   const { menu, record } = bar;
   const state = recordingSources();
-  const { audio, toggle } = recordingAudio();
+  // Older helpers have no capability flags and support the full Windows picker.
+  const windowsAvailable = !capture?.sources || capture.sources.includes("window");
+  const systemAvailable = capture?.systemAudio !== false;
+  const { audio, toggle } = recordingAudio(systemAvailable);
   let selectedName = "Main display";
   function hint() {
     bar.hint = "Record " + selectedName + (audio.mic ? " with dictation" : "") +
@@ -181,6 +247,14 @@ function recordingPicker(bar, connect, isBusy) {
     const main = get(".rp-main"), hero = get(".rp-hero"), title = get(".rp-name"), quick = get(".rp-quick");
     const extra = get(".rp-extra"), search = get("input"), results = get(".rp-results");
     const tabs = picker.querySelectorAll("[data-mode]");
+    if (!windowsAvailable) get('[data-mode="apps"]').title = "This device supports display capture only.";
+    if (!systemAvailable) {
+      for (const control of picker.querySelectorAll('[data-audio="system"],[data-audio="systemText"]')) {
+        control.disabled = true;
+        control.title = "No system audio input detected. Set up audio loopback and reload T3 Code.";
+        control.querySelector("small").textContent = "Unavailable";
+      }
+    }
     const labels = new Map(), frames = new Map();
     let apps = {}, mainId, preview, loaded = false;
     const narrow = () => picker.classList.contains("rp-narrow");
@@ -293,7 +367,7 @@ function recordingPicker(bar, connect, isBusy) {
       const current = state.current;
       for (const tab of tabs) {
         tab.setAttribute("aria-pressed", String(tab.dataset.mode === state.mode));
-        tab.disabled = !loaded || tab.dataset.mode === "apps" && !state.hasApps;
+        tab.disabled = !loaded || tab.dataset.mode === "apps" && (!windowsAvailable || !state.hasApps);
       }
       showAudio();
       if (!loaded) return;
@@ -362,7 +436,7 @@ function recordingPicker(bar, connect, isBusy) {
     search.oninput = list;
     picker.onclick = event => {
       const el = event.target.closest("button");
-      if (!el || !event.isTrusted) return;
+      if (!el || el.disabled || !event.isTrusted) return;
       const { audio: key, mode, pick } = el.dataset;
       if (key) {
         toggle(key);

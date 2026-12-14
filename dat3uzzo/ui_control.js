@@ -40,6 +40,8 @@
     const PORT = CFG.port || 47613;
     const TOKEN = CFG.token || "";
     const ROOT = typeof S.root === "string" ? S.root : "the daT3uzzo folder";
+    const FRONTEND = S.frontend && typeof S.frontend === "object" ? S.frontend : null;
+    const reloadKey = navigator.platform?.startsWith("Mac") ? "Cmd+R" : "Ctrl+R";
     const ROUTE = "/settings/general";
     const SID = "dat3uzzo";
     const PULSE = "settings-search-target-pulse"; // T3 Code's own highlight after a settings jump
@@ -63,6 +65,7 @@
       note: "px-3 text-xs text-muted-foreground sm:px-4",
       error: "px-3 text-xs text-destructive sm:px-4",
       status: "max-w-2xl text-pretty text-xs leading-normal text-foreground",
+      list: "list-disc pl-4 space-y-0.5 max-w-2xl text-xs leading-normal text-muted-foreground",
       // Button, variant outline, size sm (apps/web/src/components/ui/button.tsx).
       button: "[--control-icon-color:currentColor] [&_svg]:-mx-0.5 relative inline-flex shrink-0 cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-[var(--control-radius)] border font-medium text-base outline-none transition-[box-shadow,scale] [&:not([aria-haspopup]):not(:disabled):not([aria-disabled=true])]:will-change-[scale] [&:active:not([aria-haspopup])]:scale-[0.97] before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--control-radius)-1px)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-64 sm:text-sm "
         + "[--control-icon-color:var(--contrast-muted-foreground)] border-input bg-popover not-dark:bg-clip-padding text-foreground shadow-xs/5 dark:bg-input/32 [:hover,[data-pressed]]:bg-accent/50 dark:[:hover,[data-pressed]]:bg-input/64 "
@@ -205,6 +208,301 @@
       }, 5000);
     }
 
+    function fmtCommit(c) {
+      if (!c || !c.short) return "unknown";
+      return c.date ? `${c.short} (${c.date})` : String(c.short);
+    }
+
+    function fmtDateTime(epochSec) {
+      if (!epochSec) return "";
+      const d = new Date(Number(epochSec) * 1000);
+      if (Number.isNaN(d.getTime())) return "";
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+
+    function fmtSource(src) {
+      if (src === "auto") return "automatic";
+      if (src === "cli") return "CLI";
+      return "manual";
+    }
+
+    function appendUpdateRows(card) {
+      let autoOn = false;
+      let autoBusy = false;
+      let updatePoll = 0;
+      let restartWait = 0;
+      let reloadHint = false;
+
+      const checkBtn = el("button", C.button, "Check for updates");
+      checkBtn.type = "button";
+      checkBtn.setAttribute("data-t3ui-update-check", "");
+      const applyBtn = el("button", C.button, "Update now");
+      applyBtn.type = "button";
+      applyBtn.disabled = true;
+      applyBtn.setAttribute("data-t3ui-update-apply", "");
+
+      const ctlWrap = el("div", "flex flex-wrap items-center gap-2");
+      ctlWrap.append(checkBtn, applyBtn);
+      const updRow = row("Updates", "Checking current version...", ctlWrap, false);
+      updRow.setAttribute("data-t3ui-updates", "");
+      const textBox = updRow.querySelector("[data-t3ui-text]");
+      const commitsP = textBox && textBox.querySelector("p");
+      if (commitsP) commitsP.setAttribute("data-t3ui-update-commits", "");
+      const statusP = el("p", C.status);
+      statusP.setAttribute("data-t3ui-update-status", "");
+      statusP.style.display = "none";
+      const changesLabel = el("p", C.rowDesc);
+      changesLabel.style.display = "none";
+      const changesList = el("ul", C.list);
+      changesList.setAttribute("data-t3ui-update-changes", "");
+      changesList.style.display = "none";
+      const lastP = el("p", C.rowDesc);
+      lastP.setAttribute("data-t3ui-update-last", "");
+      lastP.style.display = "none";
+      if (textBox) textBox.append(statusP, changesLabel, changesList, lastP);
+
+      const autoSwitch = switchEl("Update daT3uzzo automatically", false, false, (b) => {
+        if (autoBusy) return;
+        const next = !autoOn;
+        autoBusy = true;
+        paintSwitch(b, next);
+        fetch(`http://127.0.0.1:${PORT}/update/auto?token=${encodeURIComponent(TOKEN)}&on=${next ? 1 : 0}`, { cache: "no-store" })
+          .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+          .then((st) => { autoBusy = false; paintUpdate(st); })
+          .catch(() => {
+            autoBusy = false;
+            paintSwitch(b, autoOn);
+            const err = document.querySelector(`#${SID} [data-t3ui-error]`);
+            if (err) err.textContent = "The helper did not answer, so automatic updates did not change.";
+          });
+      });
+      autoSwitch.setAttribute("data-t3ui-update-auto", "");
+      const autoRow = row(
+        "Update daT3uzzo automatically",
+        "Off by default. When on, the helper checks when T3 Code updates and about once a day, and applies updates only when no add-on is busy.",
+        autoSwitch,
+        false,
+      );
+
+      function renderSubjects(label, subjects, moreCount) {
+        changesList.innerHTML = "";
+        const items = Array.isArray(subjects) ? subjects : [];
+        if (!items.length) {
+          changesLabel.style.display = "none";
+          changesList.style.display = "none";
+          return;
+        }
+        changesLabel.textContent = label;
+        changesLabel.style.display = "";
+        for (const s of items) changesList.append(el("li", "", String(s)));
+        if (moreCount > 0) {
+          changesList.append(el("li", "", `and ${moreCount} more ${moreCount === 1 ? "commit" : "commits"}`));
+        }
+        changesList.style.display = "";
+      }
+
+      function paintUpdate(st) {
+        if (!st || typeof st !== "object") return;
+        autoOn = st.auto_update === true;
+        if (!autoBusy) paintSwitch(autoSwitch, autoOn);
+
+        const cur = st.current;
+        const chk = st.last_check;
+        const last = st.last_update;
+        const running = st.running === true;
+        const restarting = !!(last && last.status === "restarting");
+
+        if (commitsP) {
+          const curPart = cur ? `Current: ${fmtCommit(cur)}.` : "Current version unknown.";
+          if (!chk) {
+            commitsP.textContent = `${curPart} Not checked yet.`;
+          } else if (!chk.ok) {
+            commitsP.textContent = `${curPart} Check failed: ${chk.error || "unknown error"}`;
+          } else if (chk.update_available && chk.available) {
+            const n = Number(chk.behind || 0);
+            const countText = n > 0 ? ` (${n} new ${n === 1 ? "commit" : "commits"})` : "";
+            commitsP.textContent = `${curPart} Available: ${fmtCommit(chk.available)}${countText}.`;
+          } else {
+            const defBranch = chk.default_branch || "main";
+            commitsP.textContent = `${curPart} Up to date with origin/${defBranch}.`;
+          }
+        }
+
+        let statusText = "";
+        let statusTone = "";
+        if (running) {
+          statusText = st.phase === "checking"
+            ? "Checking for updates..."
+            : (st.phase ? `Updating daT3uzzo (${st.phase})...` : "Updating daT3uzzo...");
+          statusTone = "text-muted-foreground";
+        } else if (restarting) {
+          statusText = "Restarting the helper...";
+          statusTone = "text-muted-foreground";
+        } else if (chk && chk.ok && Array.isArray(chk.refusal_reasons) && chk.refusal_reasons.length) {
+          statusText = `Cannot apply update automatically: ${chk.refusal_reasons.join(" ")}`;
+          statusTone = "text-destructive";
+        } else if (st.deferred_reason) {
+          statusText = `Waiting to apply automatic update: ${st.deferred_reason}.`;
+          statusTone = "text-muted-foreground";
+        } else if (st.busy && chk && chk.ok && chk.update_available && chk.can_apply) {
+          statusText = `Update waiting: ${st.busy}.`;
+          statusTone = "text-muted-foreground";
+        } else if (reloadHint && last && last.status === "updated") {
+          statusText = `Press ${reloadKey} in T3 Code to load updated browser add-ons.`;
+        }
+
+        if (statusText) {
+          statusP.textContent = statusText;
+          statusP.className = `${C.status} ${statusTone}`.trim();
+          statusP.style.display = "";
+        } else {
+          statusP.textContent = "";
+          statusP.style.display = "none";
+        }
+
+        if (chk && chk.ok && chk.update_available && Array.isArray(chk.subjects) && chk.subjects.length) {
+          renderSubjects("New commits:", chk.subjects, Number(chk.more_subjects || 0));
+        } else if (last && (last.status === "updated" || last.status === "restarting") && Array.isArray(last.subjects) && last.subjects.length) {
+          renderSubjects("Changes in last update:", last.subjects, Number(last.more_subjects || 0));
+        } else {
+          renderSubjects("", [], 0);
+        }
+
+        if (last && last.message) {
+          const when = fmtDateTime(last.at);
+          const meta = [when, fmtSource(last.source)].filter(Boolean).join(", ");
+          lastP.textContent = meta ? `Last update (${meta}): ${last.message}` : `Last update: ${last.message}`;
+          lastP.className = last.status === "failed" || last.status === "refused"
+            ? "max-w-2xl text-pretty text-xs leading-normal text-destructive"
+            : C.rowDesc;
+          lastP.style.display = "";
+        } else {
+          lastP.textContent = "";
+          lastP.style.display = "none";
+        }
+
+        const canApply = !!(chk && chk.ok && chk.update_available && chk.can_apply);
+        checkBtn.disabled = running || restarting;
+        applyBtn.disabled = running || restarting || !canApply || !!st.busy;
+      }
+
+      function stopPoll() {
+        if (updatePoll) { clearInterval(updatePoll); updatePoll = 0; }
+        restartWait = 0;
+      }
+
+      function startPoll(expectRestart) {
+        stopPoll();
+        restartWait = expectRestart ? 24 : 40;
+        updatePoll = setInterval(() => {
+          try {
+            if (!document.getElementById(SID)) { stopPoll(); return; }
+            fetch(`http://127.0.0.1:${PORT}/update/state?token=${encodeURIComponent(TOKEN)}`, { cache: "no-store" })
+              .then((res) => (res.ok ? res.json() : null))
+              .then((st) => {
+                if (!st) return;
+                paintUpdate(st);
+                const stillGoing = st.running === true || (st.last_update && st.last_update.status === "restarting");
+                if (!stillGoing) {
+                  if (expectRestart && st.last_update && st.last_update.status === "updated") {
+                    reloadHint = true;
+                    paintUpdate(st);
+                  }
+                  stopPoll();
+                }
+              })
+              .catch(() => {
+                if (expectRestart && --restartWait > 0) {
+                  statusP.textContent = "Restarting the helper...";
+                  statusP.className = `${C.status} text-muted-foreground`;
+                  statusP.style.display = "";
+                } else {
+                  stopPoll();
+                  checkBtn.disabled = false;
+                  statusP.textContent = "The helper did not answer. Check dat3uzzo.log or run python -m dat3uzzo status.";
+                  statusP.className = `${C.status} text-destructive`;
+                  statusP.style.display = "";
+                }
+              });
+          } catch { stopPoll(); }
+        }, 1500);
+      }
+
+      function fetchState() {
+        fetch(`http://127.0.0.1:${PORT}/update/state?token=${encodeURIComponent(TOKEN)}`, { cache: "no-store" })
+          .then((res) => { if (!res.ok) throw new Error(`HTTP ${res.status}`); return res.json(); })
+          .then((st) => {
+            paintUpdate(st);
+            if (st && (st.running || (st.last_update && st.last_update.status === "restarting"))) {
+              startPoll(!!(st.last_update && st.last_update.status === "restarting"));
+            }
+          })
+          .catch(() => {
+            if (commitsP) commitsP.textContent = "Could not reach the helper for update status.";
+            checkBtn.disabled = false;
+            applyBtn.disabled = true;
+          });
+      }
+
+      checkBtn.addEventListener("click", () => {
+        try {
+          checkBtn.disabled = true;
+          applyBtn.disabled = true;
+          statusP.textContent = "Checking for updates...";
+          statusP.className = `${C.status} text-muted-foreground`;
+          statusP.style.display = "";
+          fetch(`http://127.0.0.1:${PORT}/update/check?token=${encodeURIComponent(TOKEN)}`, { cache: "no-store" })
+            .then((res) => res.json().catch(() => ({})).then((j) => ({ ok: res.ok, j })))
+            .then(({ ok, j }) => {
+              if (!ok) {
+                checkBtn.disabled = false;
+                statusP.textContent = String(j.message || "Could not start update check.");
+                statusP.className = `${C.status} text-destructive`;
+                return;
+              }
+              startPoll(false);
+            })
+            .catch(() => {
+              checkBtn.disabled = false;
+              statusP.textContent = "The helper did not answer, so no check ran.";
+              statusP.className = `${C.status} text-destructive`;
+            });
+        } catch { /* never break T3 */ }
+      });
+
+      applyBtn.addEventListener("click", () => {
+        try {
+          checkBtn.disabled = true;
+          applyBtn.disabled = true;
+          reloadHint = false;
+          statusP.textContent = "Updating daT3uzzo...";
+          statusP.className = `${C.status} text-muted-foreground`;
+          statusP.style.display = "";
+          fetch(`http://127.0.0.1:${PORT}/update/apply?token=${encodeURIComponent(TOKEN)}`, { cache: "no-store" })
+            .then((res) => res.json().catch(() => ({})).then((j) => ({ ok: res.ok, j })))
+            .then(({ ok, j }) => {
+              if (!ok) {
+                checkBtn.disabled = false;
+                statusP.textContent = String(j.message || "The helper refused to update.");
+                statusP.className = `${C.status} text-destructive`;
+                fetchState();
+                return;
+              }
+              startPoll(true);
+            })
+            .catch(() => {
+              checkBtn.disabled = false;
+              statusP.textContent = "The helper did not answer, so nothing changed.";
+              statusP.className = `${C.status} text-destructive`;
+            });
+        } catch { /* never break T3 */ }
+      });
+
+      card.append(updRow, autoRow);
+      fetchState();
+    }
+
     function buildSection() {
       const sec = el("section", C.section);
       sec.id = SID;
@@ -237,8 +535,19 @@
       }
       pollClient();
       if (!MODS.length) card.append(row("No add-ons found", `Add a .js file to ${ROOT}\\web and reload.`, null, false));
-      const note = el("p", C.note,
-        `Off switch outside this page: the "${NAME} off" shortcut on the desktop, or python -m dat3uzzo ui off in ${ROOT}. Then press Ctrl+R in T3 Code.`);
+      if (FRONTEND && (FRONTEND.active || FRONTEND.built)) {
+        const ver = typeof FRONTEND.version === "string" && FRONTEND.version ? FRONTEND.version : "";
+        const dir = typeof FRONTEND.dir === "string" ? FRONTEND.dir : "";
+        const desc = FRONTEND.active
+          ? `Serving from ${dir}. Switch back anytime with View > Restore Bundled Frontend.`
+          : `Built at ${dir}. In T3 Code 0.1.16 or later, open View > Use Custom Frontend..., pick this folder and click Trust and Use.`;
+        card.append(row("Custom frontend", desc, null, false, ver));
+      }
+      try { appendUpdateRows(card); } catch { /* the switches still work */ }
+      let noteText = `To disable add-ons, run python -m dat3uzzo ui off in ${ROOT}. Then press ${reloadKey} in T3 Code.`;
+      if (FRONTEND?.active) noteText += " To restore the original UI, choose View > Restore Bundled Frontend.";
+      else if (navigator.platform?.startsWith("Win")) noteText += ` You can also use the "${NAME} off" desktop shortcut.`;
+      const note = el("p", C.note, noteText);
       const err = el("p", C.error);
       err.setAttribute("data-t3ui-error", "");
       err.setAttribute("role", "status");

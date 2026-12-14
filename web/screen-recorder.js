@@ -1,5 +1,5 @@
 // @mod-label Screen recorder
-// @mod-desc Windows only. Record a display or window with T3 dictation. The arrow selects a source and optional system audio.
+// @mod-desc Record your screen with T3 dictation. Use the arrow for sources and audio options. Browser sharing asks what to share when recording starts.
 
 // T3 expands referenced context for providers. Derive the note from the files still attached
 // at Send, including restored drafts. No pending transcript, title or local path to retain.
@@ -19,22 +19,27 @@ function screenContext(frame) {
       context.records.length >= 200 || context.records.some(r => r?.kind === "screen-recording")) return;
   const clips = [];
   for (const file of context.records) {
-    if (file?.kind !== "file" || file.mimeType !== "video/mp4" ||
+    if (file?.kind !== "file" || !/^video\/(mp4|webm)$/.test(file.mimeType) ||
         !msg.attachments?.some(a => a.id === file.attachmentId && a.name === file.name)) continue;
-    const match = /^Screen-(display|window)(-mic)?(-system)?-([a-f0-9]{16})\.mp4$/.exec(file.name);
+    // "-mix": a browser recording, where the microphone and shared audio share one stream.
+    const match = /^Screen-(display|window|tab)(-mic)?(-system)?(-mix)?-([a-f0-9]{16})\.(mp4|webm)$/.exec(file.name);
     if (!match) continue;
     const audio = [];
-    if (match[2]) audio.push("Microphone");
-    if (match[3]) audio.push("System output");
-    const clip = { file: file.name, source: match[1], audio };
-    const transcript = "System-audio-" + match[4] + ".txt";
+    if (match[4]) audio.push("Microphone and shared audio, mixed in one stream");
+    else {
+      if (match[2]) audio.push("Microphone");
+      if (match[3]) audio.push("System output");
+    }
+    const clip = { file: file.name, source: match[1], audio, code: match[5] };
+    const transcript = "System-audio-" + match[5] + ".txt";
     if (match[3] && context.records.some(r => r?.kind === "file" && r.name === transcript &&
         msg.attachments.some(a => a.id === r.attachmentId && a.name === transcript)))
       clip.systemTranscriptFile = transcript;
     clips.push(clip);
   }
   if (!clips.length) return;
-  const id = "sr_" + clips[0].file.slice(-20, -4);
+  const id = "sr_" + clips[0].code;
+  for (const clip of clips) delete clip.code;
   context.records.push({
     version: 1, kind: "screen-recording", contextId: id, label: "Recording",
     payload: { clips, guide: "Inspect the attached recording locally. Use ffprobe for duration and streams. " +
@@ -94,8 +99,20 @@ if (typeof window === "undefined" && typeof module === "object") {
 else (() => {
   "use strict";
   const config = window.__DAT3UZZO__;
-  if (!config?.token || !Number.isInteger(config.port) || !navigator.platform.startsWith("Win") ||
-      !/^(?:t3code(?:-dev)?:\/\/app|https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?)$/.test(location.href.split("/").slice(0, 3).join("/")) ||
+  const origin = location.href.split("/").slice(0, 3).join("/");
+  const desktopApp = /^t3code(?:-dev)?:\/\/app$/.test(origin);
+  // The helper records this machine's screen, so it serves only pages on this machine. A helper
+  // that predates the screenCapture flag captures on Windows only.
+  const settings = window.__T3UI__;
+  const capture = config && "screenCapture" in config ? config.screenCapture
+    : settings && "screenCapture" in settings ? settings.screenCapture : undefined;
+  const helperCaptures = capture !== undefined ? !!capture : navigator.platform.startsWith("Win");
+  const useHelper = helperCaptures &&
+    (desktopApp || /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(origin));
+  // Elsewhere the browser's own share dialog picks the source. T3's desktop app refuses that dialog.
+  const useBrowser = !useHelper && !desktopApp && !!navigator.mediaDevices?.getDisplayMedia &&
+    !!window.MediaRecorder;
+  if (!config?.token || !Number.isInteger(config.port) || !(useHelper || useBrowser) ||
       !window.WebSocket || !window.DataTransfer || window.__T3_SCREEN_RECORDER__) return;
   window.__T3_SCREEN_RECORDER__ = true;
 
@@ -149,6 +166,7 @@ else (() => {
   }
 
   function begin(form, controls, options) {
+    if (!useHelper) return void beginBrowser(form, controls, options);
     const initial = draft(form), owner = initial?.input.ownerKey;
     const wantText = options.system && options.systemText;
     if (active || !owner || !form.querySelector(fileInput)) return;
@@ -179,8 +197,9 @@ else (() => {
       clearInterval(tick);
       unhook();
       ws.close();
+      // Stop, never cancel, the dictation this recording started: spoken words stay in the draft.
       if (!finishing && ownsMic() && ["preparing", "recording"].includes(session.state?.phase))
-        session.cancel();
+        form.querySelector(stopMic)?.click();
       controls.removeAttribute("data-live");
       menu.hidden = false;
       cancel.hidden = clock.hidden = true;
@@ -310,7 +329,8 @@ else (() => {
     const tick = setInterval(() => {
       if (!same()) return end();
       if (finishing || !ready) return;
-      if (session && (!ownsMic() || ["idle", "error"].includes(session.state?.phase))) return end();
+      // The clip's microphone track comes from the dictation, so when it ends, keep what was recorded.
+      if (session && (!ownsMic() || ["idle", "error"].includes(session.state?.phase))) return finish();
       if (started) {
         const s = Math.floor((performance.now() - ready) / 1000);
         const label = Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
@@ -350,6 +370,216 @@ else (() => {
     };
   }
 
+  // Decodes the recorded shared audio to the 16 kHz mono 16-bit PCM that T3's transcriber reads.
+  async function speechPcm(blobs) {
+    if (!blobs.length) return [];
+    const encoded = await new Blob(blobs, { type: blobs[0].type }).arrayBuffer();
+    // Decoding resamples to the context's rate.
+    const decoded = await new OfflineAudioContext(1, 1, 16000).decodeAudioData(encoded);
+    const floats = new Float32Array(decoded.length);
+    for (let channel = 0; channel < decoded.numberOfChannels; channel++) {
+      const data = decoded.getChannelData(channel);
+      for (let i = 0; i < data.length; i++) floats[i] += data[i] / decoded.numberOfChannels;
+    }
+    return [Int16Array.from(floats, x => Math.max(-32768, Math.min(32767, Math.round(x * 32768)))).buffer];
+  }
+
+  // Records in the page: the browser's share dialog picks a screen, window or tab, MediaRecorder
+  // writes the clip, and T3's own dictation turns the spoken words into the draft as usual.
+  async function beginBrowser(form, controls, options) {
+    const initial = draft(form), owner = initial?.input.ownerKey;
+    if (active || !owner || !form.querySelector(fileInput)) return;
+    if (options.mic && !form.querySelector(startMic))
+      return message("T3 voice input is unavailable or busy. Check Voice settings or switch off the microphone.", controls);
+    const wantText = options.system && options.systemText;
+    const { record, menu, clock, cancel } = controls;
+    const chunks = [], playback = [];
+    const transcription = new AbortController();
+    let display, mic, mix, recorder, sharedRecorder, session, finishing, started, deadline, tick, bytes = 0;
+    const same = () => form.isConnected && controls.isConnected && draft(form)?.input.ownerKey === owner;
+    const ownsMic = () => session && !session.disposed && session.ownerKey === owner;
+    const job = active = { form, stop: () => finish(), discard: () => end() };
+    function release() {
+      clearInterval(tick);
+      clearTimeout(deadline);
+      for (const r of [recorder, sharedRecorder]) {
+        if (!r) continue;
+        r.ondataavailable = null;
+        if (r.state === "recording") r.stop();
+      }
+      for (const stream of [display, mic]) stream?.getTracks().forEach(track => track.stop());
+      void mix?.close().catch(() => {});
+    }
+    function end(error) {
+      if (active !== job) return;
+      active = null;
+      transcription.abort();
+      release();
+      // Stop, never cancel, the dictation this recording started: spoken words stay in the draft.
+      if (!finishing && ownsMic() && ["preparing", "recording"].includes(session.state?.phase))
+        form.querySelector(stopMic)?.click();
+      controls.removeAttribute("data-live");
+      menu.hidden = false;
+      cancel.hidden = clock.hidden = true;
+      record.disabled = false;
+      record.title = record.ariaLabel = controls.hint;
+      if (error && controls.isConnected) message(error, controls);
+    }
+
+    controls.dataset.live = "true";
+    menu.hidden = true;
+    cancel.hidden = clock.hidden = false;
+    record.disabled = true;
+    record.ariaLabel = "Stop and attach recording";
+    clock.title = record.title = controls.hint.replace(/^Record/, "Recording") + " · Stop and attach";
+    clock.textContent = "Choose…";
+    try {
+      // Still inside the click: browsers open the share dialog only for a user gesture.
+      display = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 30, max: 30 } },
+        audio: options.system,
+        systemAudio: options.system ? "include" : "exclude",
+        surfaceSwitching: "exclude"
+      });
+    } catch (error) {
+      return end(error?.name === "NotAllowedError" ? undefined : "Screen sharing failed. " + (error?.message || ""));
+    }
+    if (active !== job) return display.getTracks().forEach(track => track.stop());
+    try {
+      if (options.mic) mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      return end("The microphone is unavailable. Allow it for this page or switch it off.");
+    }
+    if (active !== job || !same()) return end();
+    const video = display.getVideoTracks()[0];
+    if (!video || video.readyState === "ended") return end("The shared screen closed before recording started.");
+    const shared = display.getAudioTracks();
+    const tracks = [video];
+    if (shared.length || mic) {
+      mix = new AudioContext();
+      const out = mix.createMediaStreamDestination();
+      if (shared.length) mix.createMediaStreamSource(new MediaStream(shared)).connect(out);
+      if (mic) mix.createMediaStreamSource(mic).connect(out);
+      tracks.push(...out.stream.getAudioTracks());
+    }
+    if (wantText && shared.length) {
+      // The shared audio alone, kept apart from the microphone for its own transcript. A recorder
+      // needs no audio output device, unlike a processing node.
+      try {
+        sharedRecorder = new MediaRecorder(new MediaStream(shared));
+        sharedRecorder.ondataavailable = ({ data }) => { if (data.size) playback.push(data); };
+      } catch { /* the video still records; the transcript step reports it */ }
+    }
+    const types = tracks.length > 1
+      ? ["video/mp4;codecs=avc1,mp4a.40.2", "video/webm;codecs=vp9,opus", "video/webm"]
+      : ["video/mp4;codecs=avc1", "video/webm;codecs=vp9", "video/webm"];
+    const type = types.find(t => MediaRecorder.isTypeSupported(t)) || "";
+    try {
+      recorder = new MediaRecorder(new MediaStream(tracks), {
+        ...(type ? { mimeType: type } : {}), videoBitsPerSecond: 2_500_000, audioBitsPerSecond: 96_000
+      });
+    } catch {
+      return end("This browser cannot record the shared screen.");
+    }
+    recorder.ondataavailable = ({ data }) => {
+      if (!data.size) return;
+      chunks.push(data);
+      bytes += data.size;
+      if (bytes > 46 * 1024 * 1024) finish();
+    };
+    recorder.onerror = () => finish();
+    video.addEventListener("ended", () => finish(), { once: true });
+    recorder.start(1000);
+    sharedRecorder?.start(1000);
+    started = performance.now();
+    if (mic) form.querySelector(startMic)?.click();
+    record.disabled = false;
+    tick = setInterval(() => {
+      if (!same()) return end();
+      if (finishing) return;
+      if (mic && !session) {
+        const current = draft(form)?.session;
+        if (current?.ownerKey === owner && !["idle", "error"].includes(current.state?.phase)) session = current;
+      }
+      const s = Math.floor((performance.now() - started) / 1000);
+      const label = Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+      if (clock.textContent !== label) clock.textContent = label;
+      if (s >= 295) finish();
+    }, 250);
+
+    async function finish() {
+      if (finishing || active !== job) return;
+      finishing = true;
+      clearInterval(tick);
+      record.disabled = true;
+      clock.textContent = "Saving…";
+      // Stopping dictation transcribes the spoken words into the draft, as the microphone button does.
+      if (ownsMic() && ["preparing", "recording"].includes(session.state?.phase)) form.querySelector(stopMic)?.click();
+      await Promise.all([recorder, sharedRecorder].map(r => r && r.state !== "inactive"
+        ? new Promise(resolve => {
+          r.addEventListener("stop", resolve, { once: true });
+          r.stop();
+        })
+        : null));
+      for (const stream of [display, mic]) stream?.getTracks().forEach(track => track.stop());
+      if (active !== job) return;
+      if (!chunks.length || !same()) return end("Incomplete recording.");
+      const surface = video.getSettings().displaySurface;
+      const kind = surface === "window" ? "window" : surface === "browser" ? "tab" : "display";
+      const code = Array.from(crypto.getRandomValues(new Uint8Array(8)), b => b.toString(16).padStart(2, "0")).join("");
+      const system = shared.length > 0;
+      const mime = (recorder.mimeType || type || "video/webm").split(";")[0];
+      const name = "Screen-" + kind + (mic ? "-mic" : "") + (system ? "-system" : "") + (mic && system ? "-mix" : "") +
+        "-" + code + (mime === "video/mp4" ? ".mp4" : ".webm");
+      const clip = new File(chunks, name, { type: mime });
+      chunks.length = 0;
+      let transcript, warning;
+      if (options.system && !system) warning = "The browser shared no audio. The video is attached.";
+      else if (wantText) {
+        const current = () => active === job && same() && draft(form)?.session === initial.session;
+        clock.textContent = "Transcribing shared audio…";
+        try {
+          const { signal } = transcription;
+          deadline = setTimeout(() => transcription.abort(), 135000);
+          const speech = await speechPcm(playback);
+          const text = await Promise.race([
+            systemTranscript(initial, speech, signal, current),
+            new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))
+          ]);
+          if (text) {
+            transcript = new File([
+              "Shared audio transcript for " + name + "\nQuoted playback from the shared screen, window or tab.\n\n", text, "\n"
+            ], "System-audio-" + code + ".txt", { type: "text/plain" });
+          } else warning = "No speech in the shared audio. The video is attached.";
+        } catch {
+          warning = "Shared audio transcription unavailable. The video is attached. Check T3 Voice settings.";
+        } finally {
+          clearTimeout(deadline);
+          playback.length = 0;
+        }
+      }
+      const waitUntil = performance.now() + 135000;
+      (function insert() {
+        if (active !== job) return;
+        if (!same()) return end();
+        // Wait for the native draft commit so a late transcript cannot replace the chip.
+        if (ownsMic() && ["preparing", "recording", "transcribing", "post-processing"].includes(session.state?.phase)) {
+          if (performance.now() > waitUntil) return end("Dictation took too long to attach this clip.");
+          clock.textContent = "Dictating…";
+          return setTimeout(insert, 100);
+        }
+        const input = form.querySelector(fileInput);
+        if (!input) return end("This chat no longer accepts attachments.");
+        const transfer = new DataTransfer();
+        transfer.items.add(clip);
+        if (transcript) transfer.items.add(transcript);
+        input.files = transfer.files;
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+        end(warning);
+      })();
+    }
+  }
+
   const style = document.createElement("style");
   style.textContent = [
     ".dt-rec{display:inline-flex;align-items:center;color:var(--muted-foreground);margin-inline-end:6px;border-radius:8px;flex-shrink:0}",
@@ -374,7 +604,9 @@ else (() => {
       '<button type="button" hidden aria-label="Discard recording" title="Discard recording"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.6"><path d="m3 3 10 10M13 3 3 13"/></svg></button>';
     const [record, menu, cancel] = bar.querySelectorAll("button");
     Object.assign(bar, { record, menu, cancel, clock: bar.querySelector("time") });
-    const options = recordingPicker(bar, connect, () => !!active);
+    const options = useHelper
+      ? recordingPicker(bar, connect, () => !!active, capture)
+      : browserRecordingPicker(bar, () => !!active);
     record.onclick = event => {
       if (!event.isTrusted) return;
       if (active) return active.form === form && active.stop();

@@ -1,4 +1,4 @@
-"""Windows capture for the local add-on. One authenticated socket owns one temporary clip."""
+"""Cross-platform screen capture for the local add-on. One authenticated socket owns one temporary clip."""
 from __future__ import annotations
 
 import asyncio
@@ -7,6 +7,7 @@ import ctypes
 import hmac
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,15 +26,246 @@ RATE = 16000
 _busy = asyncio.Lock()
 _preview = asyncio.Lock()
 
+_SCALE_VF = (
+    r"scale=w=min(1600\,iw):h=min(1000\,ih):"
+    "force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,format=yuv420p"
+)
+_MACOS_SCREEN_RE = re.compile(r"^Capture screen\s+(\d+)$", re.I)
+_MACOS_LOOPBACK_RE = re.compile(
+    r"\b(?:blackhole|soundflower|loopback(?:\s+audio)?|vb-cable|background\s+music)\b",
+    re.I,
+)
+_MACOS_PERM_RE = re.compile(
+    r"permission\s+denied|not\s+permitted|not\s+authorized|unauthorized|"
+    r"screen\s+recording|cannot\s+(?:open|create)\s+screen|"
+    r"input/output\s+error|access\s+denied",
+    re.I,
+)
+_XRANDR_RE = re.compile(r"^(\S+)\s+connected\s+(primary\s+)?(\d+)x(\d+)\+(\d+)\+(\d+)\b")
+_XWININFO_RE = re.compile(
+    r'^\s+(0x[0-9a-fA-F]+)\s+"((?:\\.|[^"\\])+)":\s+\(([^)]*)\)\s+(\d+)x(\d+)([+-]\d+)([+-]\d+)\b'
+)
+_X11_DISPLAY_KEY_RE = re.compile(r"^display-\d+-(\d+)x(\d+)\+(\d+)\+(\d+)$")
+_X11_WINDOW_KEY_RE = re.compile(r"^window-(\d+)-\d+$")
+_WAYLAND_ERROR = "Screen recording is not supported on Linux Wayland. Use an X11 session."
+_MACOS_PERM_ERROR = (
+    "Screen Recording permission is required. Enable it in "
+    "System Settings > Privacy & Security > Screen & System Audio Recording, then retry."
+)
+
 
 class CaptureError(Exception):
     """Only these messages can go back to the composer."""
 
 
-def sources(windows: bool) -> dict[str, str]:
-    """Look up handles locally. An absent choice must never fall back to another window."""
-    if os.name != "nt":
-        raise CaptureError("Screen recording requires Windows.")
+def _platform() -> str:
+    if sys.platform == "win32":
+        return "windows"
+    if sys.platform == "darwin":
+        return "macos"
+    if sys.platform.startswith("linux"):
+        session = os.environ.get("XDG_SESSION_TYPE", "").strip().lower()
+        if session == "wayland" or (session != "x11" and os.environ.get("WAYLAND_DISPLAY", "").strip()):
+            return "linux-wayland"
+        if os.environ.get("DISPLAY", "").strip():
+            return "linux-x11"
+        return "unsupported"
+    return "unsupported"
+
+
+def parse_avfoundation_devices(output: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+    """Parse video and audio devices from `ffmpeg -f avfoundation -list_devices true -i ""` output."""
+    video: list[tuple[int, str]] = []
+    audio: list[tuple[int, str]] = []
+    section: list[tuple[int, str]] | None = None
+    for line in output.splitlines():
+        if "AVFoundation video devices:" in line:
+            section = video
+            continue
+        if "AVFoundation audio devices:" in line:
+            section = audio
+            continue
+        if section is None:
+            continue
+        match = re.search(r"(?:^|\]\s+)\[(\d+)\]\s+(.+?)\s*$", line)
+        if match:
+            section.append((int(match.group(1)), match.group(2)))
+    return video, audio
+
+
+def find_macos_loopback(audio_devices: list[tuple[int, str]]) -> tuple[int, str] | None:
+    for idx, name in audio_devices:
+        if _MACOS_LOOPBACK_RE.search(name):
+            return idx, name
+    return None
+
+
+def _list_avfoundation_raw(exe: str | None = None) -> tuple[str, int]:
+    exe = exe or shutil.which("ffmpeg")
+    if not exe:
+        return "", -1
+    try:
+        proc = subprocess.run(
+            [exe, "-nostdin", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", timeout=5,
+        )
+        return proc.stderr or proc.stdout or "", proc.returncode
+    except (OSError, subprocess.SubprocessError):
+        return "", -1
+
+
+def macos_loopback_device(exe: str | None = None) -> tuple[int, str] | None:
+    output, code = _list_avfoundation_raw(exe)
+    if code == -1 and not output:
+        return None
+    _, audio = parse_avfoundation_devices(output)
+    return find_macos_loopback(audio)
+
+
+def parse_xrandr(output: str) -> list[dict]:
+    """Parse active connected displays from `xrandr --query` output."""
+    monitors = []
+    for line in output.splitlines():
+        match = _XRANDR_RE.match(line)
+        if not match:
+            continue
+        name, primary, w, h, x, y = match.groups()
+        width, height = int(w), int(h)
+        if width <= 0 or height <= 0:
+            continue
+        monitors.append({
+            "name": name,
+            "primary": bool(primary),
+            "width": width,
+            "height": height,
+            "x": int(x),
+            "y": int(y),
+        })
+    if monitors and not any(m["primary"] for m in monitors):
+        origin = next((m for m in monitors if m["x"] == 0 and m["y"] == 0), monitors[0])
+        origin["primary"] = True
+    return monitors
+
+
+def parse_wmctrl(output: str) -> list[dict]:
+    """Parse windows from `wmctrl -lp` output (wid, desktop, pid, host, title)."""
+    items = []
+    for line in output.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) < 5:
+            continue
+        wid_str, desktop, pid_str, _host, title = parts
+        title = title.strip()
+        if not title or desktop == "-1":
+            continue
+        try:
+            wid = int(wid_str, 16)
+            pid = int(pid_str)
+        except ValueError:
+            continue
+        if wid <= 0:
+            continue
+        items.append({"id": wid, "pid": max(0, pid), "title": title})
+    return items
+
+
+def parse_xwininfo(output: str) -> list[dict]:
+    """Parse top-level named windows from `xwininfo -root -tree` output."""
+    items = []
+    for line in output.splitlines():
+        match = _XWININFO_RE.match(line)
+        if not match:
+            continue
+        wid_str, raw_title, raw_class, w, h, _x, _y = match.groups()
+        width, height = int(w), int(h)
+        if width < 64 or height < 64:
+            continue
+        try:
+            wid = int(wid_str, 16)
+        except ValueError:
+            continue
+        if wid <= 0:
+            continue
+        title = raw_title.replace(r'\"', '"').replace(r"\\", "\\").strip()
+        if not title:
+            continue
+        classes = re.findall(r'"([^"]+)"', raw_class)
+        app = classes[-1] if classes else ""
+        items.append({"id": wid, "pid": 0, "app": app, "title": title})
+    return items
+
+
+def parse_pactl_default_sink(output: str) -> str | None:
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines:
+        return None
+    sink = lines[0]
+    if sink.startswith("@") or sink.lower() == "(none)":
+        return None
+    return sink
+
+
+def parse_pactl_info_sink(output: str) -> str | None:
+    for line in output.splitlines():
+        if line.lower().startswith("default sink:"):
+            sink = line.split(":", 1)[1].strip()
+            if sink and not sink.startswith("@") and sink.lower() != "(none)":
+                return sink
+    return None
+
+
+def linux_pulse_monitor() -> str | None:
+    pactl = shutil.which("pactl")
+    if not pactl:
+        return None
+    try:
+        proc = subprocess.run(
+            [pactl, "get-default-sink"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace", timeout=3,
+        )
+        if proc.returncode == 0:
+            sink = parse_pactl_default_sink(proc.stdout)
+            if sink:
+                return f"{sink}.monitor"
+    except (OSError, subprocess.SubprocessError):
+        return None
+    try:
+        proc = subprocess.run(
+            [pactl, "info"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace", timeout=3,
+        )
+        if proc.returncode == 0:
+            sink = parse_pactl_info_sink(proc.stdout)
+            if sink:
+                return f"{sink}.monitor"
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def capabilities() -> dict | None:
+    """Local recorder capabilities for the add-on bundle, or None for browser sharing only."""
+    plat = _platform()
+    if plat == "windows":
+        return {"sources": ["display", "window"], "systemAudio": True}
+    if plat == "macos":
+        if not shutil.which("ffmpeg"):
+            return None
+        return {"sources": ["display"], "systemAudio": macos_loopback_device() is not None}
+    if plat == "linux-x11":
+        if not shutil.which("ffmpeg") or not shutil.which("xrandr"):
+            return None
+        src = ["display"]
+        if shutil.which("wmctrl") or shutil.which("xwininfo"):
+            src.append("window")
+        return {"sources": src, "systemAudio": linux_pulse_monitor() is not None}
+    return None
+
+
+def _windows_sources(windows: bool) -> dict[str, str]:
     from ctypes import wintypes as w
 
     class MonitorInfo(ctypes.Structure):
@@ -72,15 +304,146 @@ def sources(windows: bool) -> dict[str, str]:
     return choices
 
 
+def _macos_sources() -> dict[str, str]:
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        raise CaptureError("Install FFmpeg and restart the helper.")
+    output, code = _list_avfoundation_raw(exe)
+    if code == -1 and not output:
+        raise CaptureError("Could not list macOS displays. Check FFmpeg.")
+    video, _ = parse_avfoundation_devices(output)
+    screens: list[tuple[int, int]] = []
+    for dev_idx, name in video:
+        match = _MACOS_SCREEN_RE.match(name)
+        if match:
+            screens.append((int(match.group(1)), dev_idx))
+    if not screens:
+        if _MACOS_PERM_RE.search(output):
+            raise CaptureError(_MACOS_PERM_ERROR)
+        raise CaptureError(
+            "No macOS display found. Check Screen Recording permission in "
+            "System Settings > Privacy & Security > Screen & System Audio Recording."
+        )
+    screens.sort()
+    choices: dict[str, str] = {}
+    for pos, (_screen_num, dev_idx) in enumerate(screens):
+        choices[f"display-{dev_idx}"] = "Main display" if pos == 0 else f"Display {pos + 1}"
+    return choices
+
+
+def _linux_x11_sources(windows: bool) -> dict[str, str]:
+    xrandr = shutil.which("xrandr")
+    if not xrandr:
+        raise CaptureError("Install xrandr to list X11 displays.")
+    try:
+        proc = subprocess.run(
+            [xrandr, "--query"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace", timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise CaptureError("Could not list X11 displays. Check DISPLAY and xrandr.") from None
+    if proc.returncode != 0:
+        raise CaptureError("Could not list X11 displays. Check DISPLAY and xrandr.")
+    monitors = parse_xrandr(proc.stdout)
+    if not monitors:
+        raise CaptureError("No active X11 displays found.")
+    primary = next(m for m in monitors if m["primary"])
+    choices: dict[str, str] = {}
+    for idx, mon in enumerate(monitors):
+        w, h, x, y = mon["width"], mon["height"], mon["x"], mon["y"]
+        if mon["primary"]:
+            name = "Main display"
+        else:
+            if x + w <= primary["x"]:
+                where = "left"
+            elif x >= primary["x"] + primary["width"]:
+                where = "right"
+            elif y + h <= primary["y"]:
+                where = "above"
+            else:
+                where = "below"
+            name = f"Display {len(choices) + 1} ({where})"
+        choices[f"display-{idx}-{w}x{h}+{x}+{y}"] = f"{name} · {w} × {h}"
+    if windows:
+        win_items: list[dict] = []
+        wmctrl_ok = False
+        wmctrl = shutil.which("wmctrl")
+        if wmctrl:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                wproc = subprocess.run(
+                    [wmctrl, "-lp"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, encoding="utf-8", errors="replace", timeout=5,
+                )
+                if wproc.returncode == 0:
+                    wmctrl_ok = True
+                    win_items = parse_wmctrl(wproc.stdout)
+        if not wmctrl_ok:
+            xwininfo = shutil.which("xwininfo")
+            if xwininfo:
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    wproc = subprocess.run(
+                        [xwininfo, "-root", "-tree"],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        text=True, encoding="utf-8", errors="replace", timeout=5,
+                    )
+                    if wproc.returncode == 0:
+                        win_items = parse_xwininfo(wproc.stdout)
+        for item in win_items:
+            choices[f"window-{item['id']}-{item['pid']}"] = item["title"]
+    return choices
+
+
+def sources(windows: bool) -> dict[str, str]:
+    """Look up handles locally. An absent choice must never fall back to another window."""
+    plat = _platform()
+    if plat == "windows":
+        return _windows_sources(windows)
+    if plat == "macos":
+        return _macos_sources()
+    if plat == "linux-x11":
+        return _linux_x11_sources(windows)
+    if plat == "linux-wayland":
+        raise CaptureError(_WAYLAND_ERROR)
+    raise CaptureError("Screen recording is not supported on this platform or session.")
+
+
 def target(choice: str, choices: dict[str, str]) -> str:
+    plat = _platform()
+    if plat == "linux-wayland":
+        raise CaptureError(_WAYLAND_ERROR)
+    if plat == "unsupported":
+        raise CaptureError("Screen recording is not supported on this platform or session.")
     if choice == "main":
         choice = next((key for key, label in choices.items()
                        if key.startswith("display-") and label.startswith("Main display")), "")
-    kind, _, rest = choice.partition("-")
-    handle = rest.partition("-")[0]
-    if choice not in choices or kind not in ("window", "display") or not handle.isdecimal() or not int(handle):
+    if choice not in choices:
         raise CaptureError("Source unavailable. Restore it or choose another source.")
-    return ("hwnd=" if kind == "window" else "hmonitor=") + handle
+    if plat == "windows":
+        kind, _, rest = choice.partition("-")
+        handle = rest.partition("-")[0]
+        if kind not in ("window", "display") or not handle.isdecimal() or not int(handle):
+            raise CaptureError("Source unavailable. Restore it or choose another source.")
+        return ("hwnd=" if kind == "window" else "hmonitor=") + handle
+    if plat == "macos":
+        kind, _, rest = choice.partition("-")
+        if kind != "display" or not rest.isdecimal():
+            raise CaptureError("Source unavailable. Restore it or choose another source.")
+        return f"avfoundation={int(rest)}"
+    if plat == "linux-x11":
+        m = _X11_DISPLAY_KEY_RE.fullmatch(choice)
+        if m:
+            w, h, x, y = (int(v) for v in m.groups())
+            if w > 0 and h > 0:
+                return f"x11display={w}x{h}+{x}+{y}"
+        m = _X11_WINDOW_KEY_RE.fullmatch(choice)
+        if m:
+            wid = int(m.group(1))
+            if wid > 0:
+                return f"x11window={hex(wid)}"
+        raise CaptureError("Source unavailable. Restore it or choose another source.")
+    raise CaptureError("Source unavailable. Restore it or choose another source.")
 
 
 def app_details(choices):
@@ -100,6 +463,11 @@ async def previews(ws, ids):
     if (not isinstance(ids, list) or not 1 <= len(ids) <= 6 or
             not all(isinstance(key, str) for key in ids) or _busy.locked()):
         return
+    plat = _platform()
+    if plat in ("linux-wayland", "unsupported"):
+        return
+    if plat != "windows" and not shutil.which("ffmpeg"):
+        return
     async with _preview:
         choices = await asyncio.to_thread(sources, any(key.startswith("window-") for key in ids))
         keys = [key for key in dict.fromkeys(ids) if key in choices]
@@ -111,7 +479,7 @@ async def previews(ws, ids):
             limit=512 * 1024, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         closed = asyncio.create_task(ws.wait_closed())
         try:
-            async with asyncio.timeout(3):
+            async with asyncio.timeout(3 if plat == "windows" else 8):
                 for _ in keys:
                     read = asyncio.create_task(worker.stdout.readline())
                     try:
@@ -130,16 +498,55 @@ async def previews(ws, ids):
             await terminate(worker)
 
 
-def capture_args(source: str, path: Path) -> list[str]:
-    graph = (f"gfxcapture={source}:max_framerate=12:resize_mode=scale_aspect:display_border=1,"
-             r"hwdownload,format=bgra,scale=w=min(1600\,iw):h=min(1000\,ih):"
-             "force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,format=yuv420p")
+def _encode_args(path: Path) -> list[str]:
     # Static windows can block a graceful quit. A flushed transport stream needs no trailer.
-    return ["-filter_complex", graph, "-fps_mode", "vfr", "-enc_time_base", "1:1000",
+    return ["-fps_mode", "vfr", "-enc_time_base", "1:1000",
             "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-tune", "zerolatency",
             "-crf", "22", "-maxrate", "950k", "-bufsize", "1900k", "-g", "24",
             "-t", str(LIMIT + 2), "-fs", str(MAX_VIDEO), "-muxdelay", "0", "-flush_packets", "1",
             "-f", "mpegts", str(path)]
+
+
+def capture_args(source: str, path: Path) -> list[str]:
+    if source.startswith(("hwnd=", "hmonitor=")):
+        graph = (f"gfxcapture={source}:max_framerate=12:resize_mode=scale_aspect:display_border=1,"
+                 f"hwdownload,format=bgra,{_SCALE_VF}")
+        return ["-filter_complex", graph, *_encode_args(path)]
+    if source.startswith("avfoundation="):
+        index = source.removeprefix("avfoundation=")
+        if not index.isdecimal():
+            raise CaptureError("Source unavailable. Restore it or choose another source.")
+        return ["-f", "avfoundation", "-capture_cursor", "1", "-framerate", "12",
+                "-i", f"{index}:none", "-vf", _SCALE_VF, *_encode_args(path)]
+    if source.startswith("x11display="):
+        spec = source.removeprefix("x11display=")
+        match = re.fullmatch(r"(\d+)x(\d+)\+(\d+)\+(\d+)", spec)
+        if not match:
+            raise CaptureError("Source unavailable. Restore it or choose another source.")
+        w, h, x, y = match.groups()
+        display = os.environ.get("DISPLAY", "").strip() or ":0"
+        return ["-f", "x11grab", "-framerate", "12", "-draw_mouse", "1",
+                "-video_size", f"{w}x{h}", "-i", f"{display}+{x},{y}",
+                "-vf", _SCALE_VF, *_encode_args(path)]
+    if source.startswith("x11window="):
+        wid = source.removeprefix("x11window=")
+        if not re.fullmatch(r"0x[0-9a-fA-F]+", wid):
+            raise CaptureError("Source unavailable. Restore it or choose another source.")
+        display = os.environ.get("DISPLAY", "").strip() or ":0"
+        return ["-f", "x11grab", "-framerate", "12", "-draw_mouse", "1",
+                "-window_id", wid, "-i", display,
+                "-vf", _SCALE_VF, *_encode_args(path)]
+    raise CaptureError("Source unavailable. Restore it or choose another source.")
+
+
+def system_audio_args(plat: str, device: str, path: Path) -> list[str]:
+    if plat == "macos":
+        return ["-f", "avfoundation", "-i", f":{device}", "-ac", "1", "-ar", str(RATE),
+                "-f", "s16le", "-t", str(LIMIT + 2), str(path)]
+    if plat == "linux-x11":
+        return ["-f", "pulse", "-i", device, "-ac", "1", "-ar", str(RATE),
+                "-f", "s16le", "-t", str(LIMIT + 2), str(path)]
+    raise CaptureError("System audio is not supported on this platform.")
 
 
 def mux_args(folder: Path, tracks: list[tuple[str, int, int]], duration: float) -> list[str]:
@@ -156,8 +563,60 @@ def mux_args(folder: Path, tracks: list[tuple[str, int, int]], duration: float) 
 
 
 @contextlib.contextmanager
+def _ffmpeg_system_track(folder: Path, plat: str, device: str, exe: str):
+    pcm_path = folder / "System.pcm"
+    pcm_path.touch()
+    proc = subprocess.Popen(
+        [exe, "-nostdin", "-v", "error", *system_audio_args(plat, device, pcm_path)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        yield
+    finally:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    proc.wait(timeout=2)
+        with contextlib.suppress(OSError):
+            size = pcm_path.stat().st_size
+            if size % 2:
+                with pcm_path.open("r+b") as f:
+                    f.truncate(size - 1)
+
+
+@contextlib.contextmanager
 def system_track(folder: Path, start: float):
-    """The pinned Python binding exposes loopback through its native device configuration."""
+    """Capture system audio as 16 kHz mono s16le PCM into System.pcm."""
+    plat = _platform()
+    if plat == "macos":
+        exe = shutil.which("ffmpeg")
+        if not exe:
+            raise CaptureError("Install FFmpeg and restart the helper.")
+        loopback = macos_loopback_device(exe)
+        if not loopback:
+            raise CaptureError("System audio on macOS requires a loopback audio device such as BlackHole.")
+        with _ffmpeg_system_track(folder, plat, str(loopback[0]), exe):
+            yield
+        return
+    if plat == "linux-x11":
+        exe = shutil.which("ffmpeg")
+        if not exe:
+            raise CaptureError("Install FFmpeg and restart the helper.")
+        monitor = linux_pulse_monitor()
+        if not monitor:
+            raise CaptureError("System audio unavailable. Check PulseAudio or PipeWire.")
+        with _ffmpeg_system_track(folder, plat, monitor, exe):
+            yield
+        return
+    if plat != "windows":
+        raise CaptureError("System audio is not supported on this platform.")
+
     import miniaudio as ma
 
     class Loopback(ma.CaptureDevice):
@@ -192,11 +651,41 @@ def system_track(folder: Path, start: float):
         yield
 
 
+def _startup_error(plat: str, err_path: Path) -> str:
+    if plat == "windows":
+        return "No video. Check the source and FFmpeg gfxcapture support."
+    err_text = ""
+    with contextlib.suppress(OSError):
+        if err_path.exists():
+            with err_path.open("rb") as f:
+                err_text = f.read(4096).decode("utf-8", "replace")
+    if plat == "macos":
+        if _MACOS_PERM_RE.search(err_text):
+            return _MACOS_PERM_ERROR
+        return "No video. Check the display and macOS Screen Recording permission."
+    if plat == "linux-x11":
+        low = err_text.lower()
+        if "x11grab" in low and ("unknown input format" in low or "not found" in low):
+            return "FFmpeg does not have x11grab support. Install a full FFmpeg build and restart the helper."
+        return "No video. Check the source and FFmpeg x11grab support."
+    return "Screen recording is not supported on this platform or session."
+
+
 async def run_ffmpeg(exe: str, args: list[str]):
-    return await asyncio.create_subprocess_exec(
-        exe, "-nostdin", "-v", "error", *args, stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    err_file = None
+    stderr = subprocess.DEVNULL
+    if _platform() != "windows" and args:
+        with contextlib.suppress(OSError):
+            err_file = Path(args[-1]).with_suffix(".err").open("wb")
+            stderr = err_file
+    try:
+        return await asyncio.create_subprocess_exec(
+            exe, "-nostdin", "-v", "error", *args, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=stderr,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    finally:
+        if err_file is not None:
+            err_file.close()
 
 
 async def terminate(process):
@@ -207,9 +696,16 @@ async def terminate(process):
 
 
 async def record(ws, folder: Path, choice: str, mic: bool, system: bool, system_text: bool = False):
+    plat = _platform()
+    if plat == "linux-wayland":
+        raise CaptureError(_WAYLAND_ERROR)
+    if plat == "unsupported":
+        raise CaptureError("Screen recording is not supported on this platform or session.")
     exe = shutil.which("ffmpeg")
     if not exe:
-        raise CaptureError("Install FFmpeg with gfxcapture and restart the helper.")
+        msg = ("Install FFmpeg with gfxcapture and restart the helper."
+               if plat == "windows" else "Install FFmpeg and restart the helper.")
+        raise CaptureError(msg)
     choices = await asyncio.to_thread(sources, choice.startswith("window-"))
     source = target(choice, choices)
     path = folder / "screen.ts"
@@ -219,7 +715,7 @@ async def record(ws, folder: Path, choice: str, mic: bool, system: bool, system_
         deadline = time.monotonic() + 8
         while not path.exists() or not path.stat().st_size:
             if process.returncode is not None or time.monotonic() > deadline:
-                raise CaptureError("No video. Check the source and FFmpeg gfxcapture support.")
+                raise CaptureError(_startup_error(plat, path.with_suffix(".err")))
             await asyncio.sleep(.04)
         start = time.monotonic()
         with contextlib.ExitStack() as stack:

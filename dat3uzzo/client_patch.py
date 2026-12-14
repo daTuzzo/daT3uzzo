@@ -618,13 +618,15 @@ class Autopilot:
                  tag_lister: Callable[[Path], list[str]] | None = None,
                  fetcher: Callable[[str, Path], tuple[Path, Path]] | None = None,
                  started_at: Callable[[set[int]], float | None] | None = None,
-                 window_counter: Callable[[set[int]], int] | None = None):
+                 window_counter: Callable[[set[int]], int] | None = None,
+                 on_t3_update: Callable[[str], None] | None = None):
         self.lister, self.now, self.sleep = lister, now, sleep
         self.builder = builder
         self.tag_lister = tag_lister
         self.fetcher = fetcher
         self.started_at = started_at or (lambda pids: min(process_start_times(pids), default=None))
         self.window_counter = window_counter or (lambda pids: close_windows(pids, poster=lambda hwnd: True))
+        self.on_t3_update = on_t3_update
         self.last_running = 0.0
         self.build_thread: threading.Thread | None = None
         self.build_target: tuple[str, str] | None = None  # ("installed" or "ahead", version)
@@ -774,6 +776,8 @@ class Autopilot:
             if last is not None:
                 data["update"] = {"version": version, "from": last, "seen_at": now, "restart": "due"}
                 log.info("T3 Code updated from %s to %s", last, version)
+                if self.on_t3_update is not None:
+                    self.on_t3_update(f"T3 Code updated from {last} to {version}")
             _write_json(state_file(), data)
         upd = data.get("update") or {}
         if upd.get("version") != version or upd.get("restart") != "due":
@@ -976,9 +980,9 @@ def reset_stale_build() -> None:
         _write_json(build_file(), build)
 
 
-async def watch(interval: float = TICK_SECONDS) -> None:
+async def watch(interval: float = TICK_SECONDS, on_t3_update: Callable[[str], None] | None = None) -> None:
     global AUTOPILOT
-    AUTOPILOT = Autopilot()
+    AUTOPILOT = Autopilot(on_t3_update=on_t3_update)
     reset_stale_build()
     last = None
     while True:

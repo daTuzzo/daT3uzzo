@@ -16,7 +16,7 @@ Both screenshots come from the stand-in test page in `eval/`, with made-up text.
 |---|---|---|
 | **Read aloud** (`t3-read-aloud`) | browser + helper | A speaker button on each finished reply. It reads the reply aloud, with a player (play, pause, seek, speed), word highlighting, follow-along scrolling and saved audio. |
 | **Sidebar peek** (`sidebar-peek`) | browser | While the main sidebar is closed, pointing at its button slides it in over the page. It slides away when the pointer leaves it, or after you open a thread from it. |
-| **Screen recorder** (`screen-recorder`) | Windows + helper, opt-in | Record a display or window and dictate a prompt. Stop adds an MP4 to the draft for review. |
+| **Screen recorder** (`screen-recorder`) | desktop or browser, opt-in | Record a display or window and dictate a prompt. Stop adds the clip to the draft for review. |
 | **Voice cues** (`voice-cues`) | browser + helper, opt-in | Click the waveform beside Copy on a dictated message to see its measurements. Learns your usual pace and pitch locally. Optional English word timing, recording archive and personal training. |
 | **Usage periods** (`usage-periods`) | client patch, optional | The Usage page with 180 days, 1 year and a custom range. Advanced: see [Client patches](#client-patches-advanced-optional). |
 
@@ -77,13 +77,19 @@ To check it, dictate a sentence, paste a paragraph and dictate again. Send the m
 
 On Windows, run `ffmpeg -h filter=gfxcapture`. Use a build with `hwnd`, `hmonitor` and the libx264 encoder on the helper's PATH. Restart the helper after updating it. Enable **Settings > General > daT3uzzo > Screen recorder** and reload T3. The controls work on the local desktop and localhost, in a chat that accepts file attachments.
 
+On macOS, install FFmpeg with AVFoundation and libx264 on the helper's PATH. Grant permission in **System Settings > Privacy & Security > Screen & System Audio Recording**. The desktop helper captures displays only. For system audio, route playback through a loopback input such as BlackHole. Without a detected loopback input, the picker disables both system audio switches. Microphone dictation works independently.
+
+On Linux X11, install FFmpeg with `x11grab` and libx264, `xrandr` for displays, and `wmctrl` or `xwininfo` for windows. System audio uses the PulseAudio or PipeWire monitor of the default output (`pactl`).
+
+On Wayland, open T3 Code in a browser with screen sharing support. The browser asks which screen, window or tab to share when you start recording. This also applies to remote pages and browsers on a Mac or Linux machine without the local capture tools. Shared audio depends on the browser and the source. The desktop app has no browser sharing fallback.
+
 Click the camera next to Attach to record the main display. Open the arrow for **Monitors** or **Apps**. Pick a thumbnail to swap it with the large preview. The chevron beside the thumbnails opens a searchable list of the remaining sources. Selection order lasts while the composer stays mounted. If a window closes, choose a new source.
 
 The picker uses T3's theme, glass and scrollbar. Install the Windows dependencies in `requirements.txt` for Pillow previews. Opening the picker or changing sources requests local stills for up to six visible choices. Closing it clears the images. A window that blocks previews may show its icon instead.
 
 **Microphone and dictation** uses T3 Voice to put your words in the draft. Only this input contributes to Voice cues and words per minute. Turn it off to record without dictation.
 
-**System audio** starts off. It records all apps on the default Windows output, even during single-window capture. The MP4 keeps microphone and system sound on separate audio tracks. Players may play only the first track. Sound from speakers can still reach a physical microphone.
+**System audio** starts off. The helper records the output from all apps routed to that device, even during single-window capture. The MP4 keeps microphone and system sound on separate audio tracks. Players may play only the first track. Sound from speakers can still reach a physical microphone.
 
 **Transcribe system audio** starts off. Click it to enable both system audio and transcription. Turning off System audio pauses transcription. Turning it back on restores your last transcription choice while the composer stays mounted.
 
@@ -93,7 +99,7 @@ Click Stop to add the clip to the draft, or use the cross to discard it. Review 
 
 The recorder uses Windows Graphics Capture through [FFmpeg](https://ffmpeg.org/ffmpeg-filters.html#gfxcapture) and the existing audio library. It leaves SnapShot and its shortcut alone. T3 includes local frame inspection guidance with the attached clip. A provider needs file and image access to follow it.
 
-To check it, select **Apps**, record a short demonstration with both audio switches and transcription enabled, then stop. Review the MP4, the system transcript and your dictated words in the draft before sending.
+To test the recorder, choose a display with no private content or a test window where supported. Start with both audio inputs off. Stop and check the clip in the draft, then discard it. Test dictation and playback separately if you want to send audio to the configured transcription service.
 
 ### Sidebar peek
 
@@ -142,20 +148,62 @@ Install daT3uzzo for T3 Code on this computer: follow https://github.com/daTuzzo
 
 ## Where it works
 
-T3 Code has two copies of its page. The desktop app serves one from inside its `server.asar`. The T3 server serves the other to browsers, from `~/.t3/runtime/versions/<version>/client/index.html` (or `$T3CODE_HOME` instead of `~/.t3`). The helper patches both.
+T3 Code has two copies of its page. The desktop app serves one from inside its app archive (`server.asar` on Windows, `app.asar` on macOS and Linux). The T3 server serves the other to browsers, from `~/.t3/runtime/versions/<version>/client/index.html` (or `$T3CODE_HOME` instead of `~/.t3`). On Windows, the helper patches `server.asar` in place by default; on macOS, Linux, or Windows if you opt in, it can instead build a [custom frontend folder](#custom-frontend-mode) that T3 Code loads natively.
 
 | Place | Works | How it was tested |
 |---|---|---|
-| Desktop app, Windows, Nightly | Yes | On the author's PC: `status` shows the desktop app as patched, and read-aloud runs in it. |
+| Desktop app, Windows, Nightly | Yes | On the author's PC: `status` shows the desktop app as patched, and read-aloud runs in it. Custom frontend mode also works as an opt-in alternative. |
 | Desktop app, Windows, Stable | Yes, not run | T3 Code's packaging config and a unit test for the Stable file names. Stable is `T3 Code (Beta).exe` and Nightly is `T3 Code (Nightly).exe`. Both have the same app id, so both install to `%LOCALAPPDATA%\Programs\t3code`, and installing one replaces the other. |
 | Browser, T3 server on the same PC | Yes | Headless Chrome on `http://127.0.0.1:3773`: the page came with the loader block, the add-ons loaded, and `/settings` answered. |
 | Browser, T3 server on another machine | Yes, with setup | Stand-in pages and headless Chrome: an allowed origin loads the add-ons, a refused origin gets nothing. Needs `allow-origin` and the userscript or the browser extension, see [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#t3-code-on-another-machine). |
 | Hosted app `https://app.t3.codes` | Should work, not tested | It sends no Content-Security-Policy, so the userscript can run there. Same setup as another machine. |
-| Desktop app, macOS | No | macOS seals the app's files with its code signature. Use a browser with the userscript. |
-| Desktop app, Linux | No | The AppImage is read-only, and the deb installs as root. Use the browser. |
-| Browser, T3 server on Linux or macOS | Should work, not tested | The page patch and the helper are plain Python, and the unit tests run on Linux in CI. Nobody has run the helper with a real T3 Code on Linux or macOS yet. There is no autostart: start it at login with `python -m dat3uzzo serve`. |
+| Desktop app, macOS | Custom frontend, pending native test | Built and verified the client and unpacked assets from the official 0.1.16 arm64 app on Windows. The signed app stays intact. Mac permissions and recording still need a native test. |
+| Desktop app, Linux | Custom frontend, pending native test | Built and verified the client from the official 0.1.16 amd64 deb on Windows. AppImage extraction has fixture tests. Linux desktop recording still needs a native test. |
+| Browser, T3 server on Linux or macOS | Pending native test | Start the helper at login with `python -m dat3uzzo serve`. |
 | T3 Code mobile app | Optional [desktop relay](docs/HOW-IT-WORKS.md#phone-dictation) | Use the T3 microphone with the paired PC. With chat routing on, tap **Voice** on a sent message. |
 | Phone browser | No desktop helper | A phone's `127.0.0.1` is the phone. |
+
+### Custom frontend mode
+
+Use [T3 Code Stable 0.1.16](https://github.com/pingdotgg/t3code/releases/tag/v0.1.16) or later, or Nightly 0.1.16-nightly.20261208.5927 or later. Older versions lack **View > Use Custom Frontend...**. On older Linux releases, use the browser or update T3 Code. On older Macs, use the launcher below.
+
+daT3uzzo copies your installed T3 Code web client into a separate folder and adds the same loader that `patcher.py` writes. Once you approve that folder, open T3 Code from its usual icon.
+
+For a new macOS or Linux installation, run these commands from the daT3uzzo checkout with Python 3.11 or later.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m dat3uzzo install
+```
+
+If the installer printed a frontend folder, go to step 2 below. Use `.venv/bin/python` for the remaining commands unless you have activated the virtual environment. The helper starts during installation. For later logins, start it with `.venv/bin/python -m dat3uzzo serve`.
+
+- On **Windows**, in-place `server.asar` patching stays the default. Run the command below only if you want custom frontend mode instead.
+- On **macOS** and **Linux**, `install` builds the custom frontend folder when it finds a compatible T3 Code app.
+- On **macOS**, open **T3 Code with daT3uzzo** in `~/Applications` to start the helper and open the app. You can also run `.venv/bin/python -m dat3uzzo launch`. On current versions, follow the setup below once. The normal Dock icon works while the helper runs.
+- For a Linux AppImage, open T3 Code first so the helper can read the mounted app. To read a closed AppImage, install `squashfs-tools` for `unsquashfs`. The helper does not execute the AppImage.
+
+One-time setup:
+
+1. Build the folder from your installed T3 Code app:
+   ```
+   python -m dat3uzzo frontend
+   ```
+   If T3 Code lives in a custom path or is an AppImage file elsewhere, pass `--app <path>` once (for example `python -m dat3uzzo frontend --app ~/Applications/T3-Code-Nightly-x64.AppImage`). The command prints the built folder path (`%LOCALAPPDATA%\dat3uzzo\custom-frontend` on Windows, `~/.local/share/dat3uzzo/custom-frontend` on macOS and Linux).
+2. In T3 Code, open **View > Use Custom Frontend...** (on Windows and Linux, press **Alt** to show the menu bar).
+3. Paste or browse to that folder, then click **Trust and Use**. daT3uzzo never edits T3 Code's `desktop-settings.json` for you.
+4. Keep the helper running (`python -m dat3uzzo serve`). When T3 Code updates to a new version, the helper rebuilds the folder from the new installed app and replaces `index.html` last so T3 Code reloads on its own.
+
+Check status with `python -m dat3uzzo frontend status`, stop automatic rebuilds with `python -m dat3uzzo frontend disable`, or remove the folder with `python -m dat3uzzo frontend clean`. To return to T3 Code's built-in page at any time, even if the window is blank or broken, choose **View > Restore Bundled Frontend** in T3 Code's native menu.
+
+To verify a Mac install, check **Settings > General > daT3uzzo** for **Custom frontend** and **Check for updates**. Open T3 Code from the Dock again and confirm that `.venv/bin/python -m dat3uzzo frontend status` still reports `active in T3 Code`.
+
+#### Older Mac releases
+
+On Stable 0.1.15 or an older Nightly without the menu, skip the folder setup. Open **T3 Code with daT3uzzo** each time. If T3 Code is already running, the launcher asks before reopening it. The launcher keeps a private pipe open for that session. Closing the pipe quits the app. Restarting the helper leaves the pipe alone.
+
+After upgrading T3 Code, open the same launcher. It detects the new version and shows the folder setup if needed. It leaves an open T3 Code session running. Use `.venv/bin/python -m dat3uzzo status` to check the launcher and frontend.
 
 ## Turn add-ons on and off
 
@@ -167,9 +215,30 @@ T3 Code has two copies of its page. The desktop app serves one from inside its `
   .venv\Scripts\python -m dat3uzzo ui on
   .venv\Scripts\python -m dat3uzzo ui mod t3-read-aloud off
   ```
-- **When T3 Code's page is broken**: double-click the **daT3uzzo off** shortcut on the desktop, then press Ctrl+R in T3 Code. Without the shortcut, edit `%LOCALAPPDATA%\dat3uzzo\ui.json` and set `"enabled": false`.
+- **When T3 Code's page is broken**: double-click the **daT3uzzo off** shortcut on the desktop (Windows), run `python -m dat3uzzo ui off`, or edit `%LOCALAPPDATA%\dat3uzzo\ui.json` (`~/.local/share/dat3uzzo/ui.json` on macOS and Linux) and set `"enabled": false`, then reload T3 Code (Ctrl+R or Cmd+R). In custom frontend mode, **View > Restore Bundled Frontend** in T3 Code's native menu is the T3-side fallback that switches back to the built-in UI even if the page cannot load.
 
 When the master switch is off, the helper still sends the switches page but no add-on. A client patch goes back to T3 Code's original files at the next T3 Code restart.
+
+## Updating daT3uzzo
+
+daT3uzzo tracks `origin/main` (or the default branch of `origin`) in your Git clone.
+
+- **In T3 Code**: open **Settings > General > daT3uzzo**. The **Updates** row shows the current commit (short SHA and date), the available commit when one is ready, a short list of new commit subjects, and the result of the last update.
+  - Click **Check for updates** to fetch `origin` and see what is new without changing any files.
+  - Click **Update now** to pull the update, reinstall changed dependencies, and restart the helper. Press **Cmd+R** on macOS or **Ctrl+R** on Windows and Linux to reload the add-ons.
+- **From a terminal**, in the daT3uzzo folder:
+  ```
+  .venv\Scripts\python -m dat3uzzo update --check
+  .venv\Scripts\python -m dat3uzzo update
+  ```
+- **Automatic updates**: turn on **Update daT3uzzo automatically** in **Settings > General > daT3uzzo** (off by default). When on, the helper checks when T3 Code itself updates and about once a day. It applies an update only when no add-on is busy (for example, no screen recording, read-aloud speech, voice dictation, voice training, or client patch build in progress).
+- **How to know an automatic update happened**: open **Settings > General > daT3uzzo** to see the updated commit, the timestamped **Last update** line marked `automatic`, and the list of commits that changed. You can also run `.venv\Scripts\python -m dat3uzzo status` or read `%LOCALAPPDATA%\dat3uzzo\dat3uzzo.log`.
+
+How an update runs safely:
+- It runs `git fetch origin` and fast-forwards only to `origin/<default branch>`.
+- If `requirements.txt` changed, it reinstalls Python dependencies into the clone's `.venv`. If `dat3uzzo/package-lock.json` changed, it runs `npm ci` in `dat3uzzo/`.
+- It verifies that the updated Python code imports cleanly, then restarts only the helper (T3 Code is not restarted). If any step fails after the pull, it reports why and keeps the helper running on the code it already has.
+- It refuses and explains why whenever the clone has uncommitted changes, untracked files, sits on a branch other than the default, has a detached HEAD, or has local commits not on `origin`. It never stashes, resets, merges, or discards anything.
 
 ## Write a new add-on
 

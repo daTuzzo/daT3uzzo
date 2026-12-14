@@ -38,7 +38,8 @@ class RecordingPicker(unittest.IsolatedAsyncioTestCase):
         ws.wait_closed.side_effect = asyncio.Event().wait
         worker = Mock(returncode=0, wait=AsyncMock(), stdout=AsyncMock())
         worker.stdout.readline.return_value = b'{"id":"window-22-3","image":null}\n'
-        with (patch.object(recorder.ui, "active", return_value=True),
+        with (patch.object(recorder, "_platform", return_value="windows"),
+              patch.object(recorder.ui, "active", return_value=True),
               patch.object(recorder, "sources", return_value={"window-22-3": "Sample"}),
               patch.object(asyncio, "create_subprocess_exec", return_value=worker) as spawn):
             for ids in (None, [], ["window-22-4"], [False], ["main"], ["window-22-3"] * 7):

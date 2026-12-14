@@ -32,8 +32,9 @@ INTEGRITY_FUSE_INDEX = 4  # EnableEmbeddedAsarIntegrityValidation
 COMMENT_LINE = re.compile(r"(?m)^[ \t]*//[^\n]*\n")
 
 
-NOT_PATCHED = ("this OS's desktop app is not patched: macOS seals the app's files with its signature, and Linux "
-               "installs it read-only (AppImage) or as root (deb). Use a browser with the userscript (README).")
+NOT_PATCHED = ("this OS's desktop app is not patched in place: macOS seals the app's files with its signature, "
+               "and Linux installs it read-only (AppImage) or as root (deb). Use custom frontend mode "
+               "(`python -m dat3uzzo frontend`) or a browser (README).")
 
 
 PATCH_DESKTOP = os.name == "nt"  # see NOT_PATCHED; tests on other systems turn it on for their fakes

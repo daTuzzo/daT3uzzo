@@ -245,7 +245,8 @@ class Cli(Base):
         self.assertEqual(code, 0)
         self.assertIn("daT3uzzo is off", out)
         self.assertIn("inactive while daT3uzzo is off", out)
-        self.assertIn("Press Ctrl+R in T3 Code.", out)
+        shortcut = "Cmd+R" if sys.platform == "darwin" else "Ctrl+R"
+        self.assertIn(f"Press {shortcut} in T3 Code.", out)
         self.assertFalse(ui.read_state()["enabled"])
         self.run_cli("ui", "on")
         self.assertTrue(ui.read_state()["enabled"])

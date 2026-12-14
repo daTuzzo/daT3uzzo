@@ -15,6 +15,7 @@ from . import config, ui, voice_alignment, voice_context, voice_store, voice_tra
 
 _decoder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dictation")
 _training = asyncio.Lock()
+active_captures = 0
 
 
 def training_python():
@@ -107,57 +108,62 @@ async def handler(ws, token):
         if not capture or not (state["saving"] or timing):
             return
 
+        global active_captures
         pcm = bytearray()
         timings = []
         recognizer = None
         stopped = False
         length = 0
-        while True:
-            frame = await asyncio.wait_for(ws.recv(), 180 if stopped else 30)
-            if not ui.active(ui.VOICE_CUES):
-                return
-            if isinstance(frame, bytes):
-                length += len(frame)
-                if stopped or not frame or len(frame) % 2 or length > voice_store.MAX_PCM:
+        active_captures += 1
+        try:
+            while True:
+                frame = await asyncio.wait_for(ws.recv(), 180 if stopped else 30)
+                if not ui.active(ui.VOICE_CUES):
                     return
-                if state["saving"] or align:
-                    pcm.extend(frame)
-            elif frame == "stop" and not stopped and length:
-                stopped = True
-                frame = None
-            elif stopped:
-                data = json.loads(frame)
-                if data.get("action") == "align" and align:
-                    align = False
-                    try:
-                        matched = await asyncio.get_running_loop().run_in_executor(
-                            _decoder, voice_alignment.desktop, data.get("raw"), data.get("peaks"), pcm, timings)
-                    except Exception:
-                        matched = []
-                    await ws.send(json.dumps({"aligned": matched}))
-                    if not state["saving"]:
+                if isinstance(frame, bytes):
+                    length += len(frame)
+                    if stopped or not frame or len(frame) % 2 or length > voice_store.MAX_PCM:
                         return
-                    continue
-                if not state["saving"] or data.get("action") != "commit" or data.get("bytes") != length:
+                    if state["saving"] or align:
+                        pcm.extend(frame)
+                elif frame == "stop" and not stopped and length:
+                    stopped = True
+                    frame = None
+                elif stopped:
+                    data = json.loads(frame)
+                    if data.get("action") == "align" and align:
+                        align = False
+                        try:
+                            matched = await asyncio.get_running_loop().run_in_executor(
+                                _decoder, voice_alignment.desktop, data.get("raw"), data.get("peaks"), pcm, timings)
+                        except Exception:
+                            matched = []
+                        await ws.send(json.dumps({"aligned": matched}))
+                        if not state["saving"]:
+                            return
+                        continue
+                    if not state["saving"] or data.get("action") != "commit" or data.get("bytes") != length:
+                        return
+                    saved = await asyncio.to_thread(voice_store.store, state["generation"], data, pcm, timings)
+                    await ws.send(json.dumps({"saved": saved}))
                     return
-                saved = await asyncio.to_thread(voice_store.store, state["generation"], data, pcm, timings)
-                await ws.send(json.dumps({"saved": saved}))
-                return
-            else:
-                return
-            if timing:
-                try:
-                    recognizer, words = await asyncio.get_running_loop().run_in_executor(
-                        _decoder, recognize, recognizer, frame)
-                except Exception:
-                    timing = False
-                    await ws.send('{"timingError":true}')
                 else:
-                    if words:
-                        timings.extend(words)
-                        await ws.send(json.dumps({"words": words}))
-            if stopped and not (state["saving"] or align):
-                return
+                    return
+                if timing:
+                    try:
+                        recognizer, words = await asyncio.get_running_loop().run_in_executor(
+                            _decoder, recognize, recognizer, frame)
+                    except Exception:
+                        timing = False
+                        await ws.send('{"timingError":true}')
+                    else:
+                        if words:
+                            timings.extend(words)
+                            await ws.send(json.dumps({"words": words}))
+                if stopped and not (state["saving"] or align):
+                    return
+        finally:
+            active_captures = max(0, active_captures - 1)
     except (TimeoutError, ConnectionClosed):
         return
     except Exception:

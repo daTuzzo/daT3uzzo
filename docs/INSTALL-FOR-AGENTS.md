@@ -43,7 +43,7 @@ A version folder name ending in `-nightly.<date>.<n>` is Nightly, any other is S
 
 If there is no desktop app on Windows and no version folder, T3 Code is not installed here. Stop and tell the user.
 
-On macOS and Linux, daT3uzzo patches only the page that the T3 server sends to browsers. The desktop window there is not patched. Tell the user this before you go on.
+On macOS and Linux, check for **View > Use Custom Frontend...**. It first appeared in Stable 0.1.16 and Nightly 0.1.16-nightly.20261208.5927. The commands `install` and `python -m dat3uzzo frontend` build a separate folder from a current app. Ask the user to select that folder in T3 Code and click **Trust and Use**. Leave `desktop-settings.json` untouched. On older Linux builds, use the browser or update T3 Code.
 
 ## 2. Check Python
 
@@ -83,6 +83,8 @@ python3 -m venv .venv
 `install` patches T3 Code's page, adds the Windows Startup shortcut and the two desktop switch shortcuts (Windows only), and starts the helper. Running it again is safe.
 
 On macOS and Linux there is no autostart. Tell the user to start the helper at login with `<folder>/.venv/bin/python -m dat3uzzo serve`, for example from their desktop's autostart settings.
+
+On macOS the user can also open **T3 Code with daT3uzzo** in `~/Applications` or run `.venv/bin/python -m dat3uzzo launch`. Both start the helper. On releases before the menu, use this launcher for each session. Leave a running app alone until the user agrees to reopen it. After a T3 Code upgrade the same icon switches to the native folder setup. Verify with `.venv/bin/python -m dat3uzzo status`. Mac desktop recording needs FFmpeg and screen recording permission. System audio needs a loopback input.
 
 ## 4. Verify
 
@@ -131,6 +133,7 @@ If T3 Code's page breaks after an install or an update, turn every add-on off. A
 - `.venv\Scripts\python -m dat3uzzo ui off` in the daT3uzzo folder.
 - The **daT3uzzo off** shortcut on the Windows desktop.
 - Edit `%LOCALAPPDATA%\dat3uzzo\ui.json` (`~/.local/share/dat3uzzo/ui.json` elsewhere) so it says `"enabled": false`.
+- In custom frontend mode, the user can also choose **View > Restore Bundled Frontend** in T3 Code's native menu to return to the built-in page immediately.
 
 Then ask the user to press Ctrl+R in T3 Code. `ui status` lists each add-on, and `ui mod <id> off` turns off one of them. `ui on` turns everything back on.
 

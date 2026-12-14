@@ -5,7 +5,10 @@ python -m dat3uzzo allow-origin <url>     let a T3 Code page on another origin l
 python -m dat3uzzo deny-origin <url>      take that back
 python -m dat3uzzo origins                the allowed origins, the userscript and the extension
 python -m dat3uzzo extension              write the browser extension folder
+python -m dat3uzzo frontend [build|status|disable|clean]  custom frontend folder for desktop (Windows, macOS, Linux)
 python -m dat3uzzo client status|rebuild|apply|restore    client patches (debugging; the helper does it all)
+python -m dat3uzzo update [--check]       check for or apply a daT3uzzo update
+python -m dat3uzzo launch [app]           open T3 Code with the add-ons on macOS
 python -m dat3uzzo restart                the helper itself: stop it, start it outside any process tree"""
 from __future__ import annotations
 
@@ -19,11 +22,12 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import audio_cache, client_patch, config, desktop, migrate, origins, patcher, ui
+from . import audio_cache, client_patch, config, desktop, frontend, migrate, origins, patcher, ui, updater
 from .tts import keys as tts_keys
 
 STARTUP_LINK = Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Startup/daT3uzzo.lnk"
 UI_LINKS = {"off": f"{ui.NAME} off.lnk", "on": f"{ui.NAME} on.lnk"}
+RELOAD_KEY = "Cmd+R" if sys.platform == "darwin" else "Ctrl+R"
 
 
 def health() -> dict | None:
@@ -77,7 +81,7 @@ def stop() -> bool:
         urllib.request.urlopen(f"http://{config.HOST}:{config.PORT}/shutdown?token={config.token()}", timeout=2).read()
     except OSError:
         pass
-    for _ in range(20):
+    for _ in range(40):
         time.sleep(0.25)
         if not health():
             return True
@@ -158,18 +162,40 @@ def cmd_status(_args) -> int:
     saved = audio_cache.stats()
     print(f"saved audio: {saved['bytes'] / 1e6:.0f} MB of {saved['cap'] / 1e6:.0f} MB, {saved['pieces']} pieces")
     print(f"autostart:  {'yes' if STARTUP_LINK.exists() else 'no'}")
+    if sys.platform == "darwin":
+        from . import mac_launch
+        print(f"launcher:   {mac_launch.launcher_path() if mac_launch.launcher_path().exists() else 'not installed'}")
+        if mac_launch.read_state():
+            print("launcher:   legacy session running with the add-ons")
+        else:
+            app, source = mac_launch.target()
+            if app and mac_launch.legacy(app, source):
+                print("launcher:   use T3 Code with daT3uzzo or run python -m dat3uzzo launch")
     if migrate.pending():
         print("migration:  parts of the first release (t3-read-aloud) are left; run install again")
     block = patcher.loader_block(config.PORT, config.token())
     for asar in desktop.find_asars():
         version = client_patch.archive_version(asar) or "unknown version"
         print(f"desktop:    {desktop.channel(asar)} {version} in {asar.parent.parent}: {desktop.state(asar, block)}")
-    if os.name != "nt":
+    if not desktop.PATCH_DESKTOP:
         print(f"desktop:    {desktop.NOT_PATCHED}")
+        for line in frontend.status_lines():
+            print(line)
+    elif frontend.read_meta() or (frontend.frontend_dir() / "index.html").is_file() or frontend.is_active_in_t3():
+        for line in frontend.status_lines():
+            print(line)
     allowed = origins.load()
     print(f"origins:    {len(allowed)} allowed{': ' + ', '.join(allowed) if allowed else ''}")
     for path in patcher.index_files(config.t3_home()):
         print(f"server:     {path.parent.parent.name}: {desktop.page_state(path.read_text(encoding='utf-8'), block)}")
+    cur = updater.current_info()
+    upd_state = updater.read_state()
+    ver = f"{cur['short']} ({cur['date']})" if cur else "unknown"
+    auto = "on" if upd_state["auto_update"] else "off"
+    print(f"update:     {ver}, automatic updates {auto}")
+    last_upd = upd_state.get("last_update")
+    if isinstance(last_upd, dict) and last_upd.get("message"):
+        print(f"last update: {last_upd['message']}")
     print(f"log:        {config.data_dir() / 'dat3uzzo.log'}")
     return 0
 
@@ -206,7 +232,7 @@ def cmd_ui(args) -> int:
             return 1
         print_ui(view)
         if query:
-            print("Press Ctrl+R in T3 Code.")
+            print(f"Press {RELOAD_KEY} in T3 Code.")
         return 0
     finally:
         if args.hold > 0:  # the desktop shortcuts: keep the console open long enough to read it
@@ -260,14 +286,101 @@ def cmd_origins(_args) -> int:
     return 0
 
 
+def cmd_frontend(args) -> int:
+    return frontend.cmd(args.args, app_override=args.app, auto=args.auto)
+
+
 def cmd_client(args) -> int:
     return client_patch.cmd(args.args, args.hold)
 
 
+def _fmt_commit(info: dict | None) -> str:
+    if not info:
+        return "unknown"
+    subj = info.get("subject") or ""
+    base = f"{info.get('short', '?')} ({info.get('date', '?')})"
+    return f"{base} {subj}".rstrip()
+
+
+def _print_subjects(subjects: list[str], more: int = 0) -> None:
+    if not subjects:
+        return
+    print("changes:")
+    for subj in subjects:
+        print(f"  - {subj}")
+    if more > 0:
+        word = "commit" if more == 1 else "commits"
+        print(f"  - and {more} more {word}")
+
+
+def cmd_update(args) -> int:
+    """Check for or apply a daT3uzzo update from origin/<default branch>."""
+    if args.check:
+        res = updater.check()
+        if not res["ok"]:
+            print(f"error: {res['error']}", file=sys.stderr)
+            return 1
+        branch = res["branch"] or "detached HEAD"
+        default_branch = res["default_branch"] or "unknown"
+        print(f"branch:     {branch} (default: {default_branch})")
+        print(f"current:    {_fmt_commit(res['current'])}")
+        print(f"available:  {_fmt_commit(res['available'])}")
+        if res["refusal_reasons"]:
+            if res["update_available"]:
+                word = "commit" if res["behind"] == 1 else "commits"
+                print(f"status:     {res['behind']} new {word} available (cannot apply automatically)")
+            else:
+                print("status:     cannot apply update automatically")
+            _print_subjects(res["subjects"], res.get("more_subjects", 0))
+            print("reasons:")
+            for reason in res["refusal_reasons"]:
+                print(f"  - {reason}")
+        elif res["update_available"]:
+            word = "commit" if res["behind"] == 1 else "commits"
+            print(f"status:     {res['behind']} new {word} available")
+            _print_subjects(res["subjects"], res.get("more_subjects", 0))
+        else:
+            print("status:     up to date")
+        return 0
+
+    res = updater.apply(source="cli")
+    status = res.get("status")
+    if status == "up_to_date":
+        print(res["message"])
+        return 0
+    if status == "refused":
+        print(f"current:    {_fmt_commit(res.get('from'))}")
+        if res.get("to"):
+            print(f"available:  {_fmt_commit(res.get('to'))}")
+        print("refused: cannot apply update", file=sys.stderr)
+        for reason in res.get("refusal_reasons") or [res.get("error", "")]:
+            if reason:
+                print(f"  - {reason}", file=sys.stderr)
+        return 1
+    if status == "updated":
+        old = res.get("from") or {}
+        new = res.get("to") or {}
+        print(f"updated:    {old.get('short', '?')} ({old.get('date', '?')}) -> "
+              f"{new.get('short', '?')} ({new.get('date', '?')})")
+        _print_subjects(res.get("subjects") or [], int(res.get("more_subjects") or 0))
+        if res.get("deps_updated"):
+            print(f"deps:       updated {', '.join(res['deps_updated'])}")
+        for note in res.get("notes") or []:
+            print(f"note:       {note}")
+        print(f"helper:     {res.get('helper', 'restarted')}")
+        print(f"Reload T3 Code ({RELOAD_KEY}) to use updated browser add-ons.")
+        return 0
+    print(f"error: {res.get('message', 'Update failed.')}", file=sys.stderr)
+    return 1
+
+
 def cmd_restart(_args) -> int:
     """Stop the helper and start it again outside the caller's process tree. T3 Code is not touched."""
-    print("helper: " + ("stopped" if stop() else "did not stop; end it in Task Manager"))
-    if start_detached():
+    if not stop():
+        print("helper: did not stop; end it in Task Manager")
+        return 1
+    print("helper: stopped")
+    if start_detached() or (time.sleep(1.0) is None and start_detached()):
         h = health()
         print(f"helper: started, pid {h['pid'] if h else '?'}")
         return 0
@@ -283,10 +396,82 @@ def cmd_extension(_args) -> int:
     return 0
 
 
+def cmd_launch(args) -> int:
+    if sys.platform != "darwin" or len(args.args) > 1:
+        print("macOS usage: python -m dat3uzzo launch [app]", file=sys.stderr)
+        return 2
+    from . import mac_launch
+
+    def fail(text: str) -> int:
+        print(text, file=sys.stderr)
+        if args.ask:
+            mac_launch.tell(text)
+        return 1
+
+    app, source = mac_launch.target(args.args[0] if args.args else None)
+    if not app or not mac_launch.bundle_info(app):
+        return fail("Cannot find the selected T3 Code app. Run python -m dat3uzzo launch <path-to-app>.")
+    if not mac_launch.legacy(app, source):
+        if not source:
+            return fail(f"Cannot read the T3 Code client in {app}. Check the installation.")
+        if frontend.read_meta().get("enabled") is False:
+            return fail("Custom frontend disabled. Run python -m dat3uzzo frontend to enable it.")
+        try:
+            result = frontend.build(source=source)
+        except (frontend.FrontendError, OSError) as exc:
+            return fail(f"Cannot build the custom frontend: {exc}")
+        if not health() and not start_detached():
+            return fail("The helper did not start. Check dat3uzzo.log.")
+        if subprocess.run(["open", str(app)], check=False).returncode:
+            return fail(f"Could not open {app}.")
+        if not frontend.is_active_in_t3(result.dest):
+            text = "\n".join(frontend.setup_instructions(result.dest, version=result.version))
+            print(text)
+            if args.ask:
+                mac_launch.tell(text)
+        return 0
+
+    if not health() and not start_detached():
+        return fail("The helper did not start. Check dat3uzzo.log.")
+    if mac_launch.read_state():
+        return subprocess.run(["open", "-b", mac_launch.BUNDLE_ID], check=False).returncode
+    if mac_launch.is_running():
+        if not args.ask:
+            return fail("Quit T3 Code (Cmd+Q), then run launch again.")
+        if not mac_launch.ask("T3 Code is open. Quit it and reopen with the add-ons?", "Quit and reopen"):
+            return 1
+        if not mac_launch.quit_app():
+            return fail("T3 Code did not quit. Quit it yourself, then open the launcher again.")
+    keeper = mac_launch.start_keeper(app)
+    if keeper is None:
+        return fail(f"T3 Code did not start. See {config.data_dir() / 'mac-launcher.log'}.")
+    print(f"T3 Code {mac_launch.version(app)} started with the add-ons (keeper pid {keeper}).")
+    return 0
+
+
+def cmd_keep(args) -> int:
+    if sys.platform != "darwin" or len(args.args) != 1:
+        return 2
+    import logging
+    from . import mac_launch
+    app, source = mac_launch.target(args.args[0])
+    if not app or not mac_launch.bundle_info(app) or not mac_launch.legacy(app, source):
+        return 2
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    return mac_launch.keep(app)
+
+
 def cmd_patch(_args) -> int:
     block = patcher.loader_block(config.PORT, config.token())
     for asar in desktop.find_asars():
         print(f"desktop {asar.parent.parent.name}: {desktop.patch_asar(asar, block)}")
+    if frontend.should_watch():
+        try:
+            res = frontend.sync_if_enabled(block)
+            if res.outcome != "skipped":
+                print(f"frontend {res.version or 'unknown'}: {res.outcome} ({res.dest})")
+        except frontend.FrontendError as e:
+            print(f"frontend: {e}", file=sys.stderr)
     for version, outcome in patcher.patch_all(config.t3_home(), block).items():
         print(f"server {version}: {outcome}")
     return 0
@@ -307,6 +492,16 @@ def cmd_install(args) -> int:
         print(f"migration: stopped: {e}", file=sys.stderr)
         return 1
     cmd_patch(args)
+    legacy = False
+    if sys.platform == "darwin":
+        from . import mac_launch
+        app, source = mac_launch.target()
+        if app and mac_launch.bundle_info(app):
+            legacy = mac_launch.legacy(app, source)
+        try:
+            print(f"launcher:  {mac_launch.write_launcher(app)}")
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"launcher: {e}. Use python -m dat3uzzo launch instead.", file=sys.stderr)
     if os.name == "nt":
         add_autostart()
         print(f"autostart: {STARTUP_LINK}")
@@ -314,6 +509,17 @@ def cmd_install(args) -> int:
             print(f"shortcut:  {link}")
     else:  # the Startup folder and .lnk shortcuts are Windows only
         print("autostart: Windows only. Start the helper at login with: python -m dat3uzzo serve")
+        if legacy:
+            print("This release needs the launcher. Open T3 Code with daT3uzzo in ~/Applications.")
+        elif frontend.read_meta().get("enabled") is not False:
+            try:
+                res = frontend.build()
+                print(f"frontend:  {res.dest} ({res.outcome}, {res.version or 'unknown version'})")
+                for line in frontend.setup_instructions(res.dest, active=frontend.is_active_in_t3(res.dest),
+                                                        version=res.version):
+                    print(line)
+            except frontend.FrontendError as e:
+                print(f"frontend:  {e}")
     if health():
         print("helper: already running")
     elif start_detached():
@@ -321,7 +527,8 @@ def cmd_install(args) -> int:
     else:
         print("helper: did not start; see the log")
         return 1
-    print("Reload T3 Code (Ctrl+R) once. Updates are patched automatically from now on.")
+    if not legacy:
+        print(f"Reload T3 Code ({RELOAD_KEY}) once to load the add-ons.")
     if kept:
         print(f"migration: {len(kept)} old entries stayed in {migrate.old_dir()}; see the lines above")
     return 0
@@ -349,9 +556,19 @@ def cmd_uninstall(args) -> int:
         print("autostart: removed")
         remove_ui_shortcuts()
         print(f"shortcuts: removed {', '.join(UI_LINKS.values())}")
+    if sys.platform == "darwin":
+        from . import mac_launch
+        if mac_launch.remove_launcher():
+            print("launcher: removed")
     cmd_unpatch(args)
+    if frontend.read_meta() or frontend.frontend_dir().exists():
+        was_active = frontend.is_active_in_t3()
+        frontend.disable(remove_files=True)
+        print(f"frontend: removed {frontend.frontend_dir()}")
+        if was_active:
+            print("In T3 Code, open View > Restore Bundled Frontend to return to the built-in page.")
     remove_cache(args.keep_cache)
-    print("Reload T3 Code (Ctrl+R) to drop the buttons.")
+    print(f"Reload T3 Code ({RELOAD_KEY}) to drop the buttons.")
     return 0
 
 
@@ -379,15 +596,29 @@ def main() -> int:
     ap = argparse.ArgumentParser(prog="python -m dat3uzzo")
     ap.add_argument("command", nargs="?", default="serve",
                     choices=["serve", "install", "uninstall", "status", "patch", "unpatch", "ui",
-                             "allow-origin", "deny-origin", "origins", "extension", "client", "restart"])
+                             "allow-origin", "deny-origin", "origins", "extension", "frontend", "client", "update",
+                             "restart", "launch", "keep"])
     ap.add_argument("args", nargs="*", help="for ui: on, off, status, or mod <id> on|off; "
                                             "for allow-origin and deny-origin: the page's URL; "
+                                            "for frontend: build, status, disable or clean; "
                                             "for client: status, rebuild, apply or restore")
+    ap.add_argument("--app", default=None, help="for frontend: path to T3 Code app, AppImage or server.asar")
+    ap.add_argument("--auto", action="store_true", help="for frontend: clear a saved --app path and auto-detect")
     ap.add_argument("--hold", type=float, default=0, help=argparse.SUPPRESS)
     ap.add_argument("--keep-cache", action="store_true", help="for uninstall: keep the saved audio")
+    ap.add_argument("--check", action="store_true", help="for update: check for updates without applying")
+    ap.add_argument("--ask", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
-    if args.args and args.command not in ("ui", "allow-origin", "deny-origin", "client"):
+    if args.ask and args.command != "launch":
+        ap.error("--ask is only used with launch")
+    if args.check and args.command != "update":
+        ap.error("--check is only used with update")
+    if args.args and args.command not in ("ui", "allow-origin", "deny-origin", "frontend", "client", "launch", "keep"):
         ap.error(f"{args.command} takes no arguments")
+    if (args.app is not None or args.auto) and args.command != "frontend":
+        ap.error("--app and --auto are for the frontend command only")
+    if args.app is not None and args.auto:
+        ap.error("choose either --app or --auto, not both")
     if args.command not in ("install", "uninstall") and migrate.first_run():
         # Any other command would create new state files (a token, client-patches.json) that the
         # migration would then keep instead of the old ones.
@@ -398,7 +629,8 @@ def main() -> int:
         "serve": cmd_serve, "install": cmd_install, "uninstall": cmd_uninstall,
         "status": cmd_status, "patch": cmd_patch, "unpatch": cmd_unpatch, "ui": cmd_ui,
         "allow-origin": cmd_origin, "deny-origin": cmd_origin, "origins": cmd_origins,
-        "extension": cmd_extension, "client": cmd_client, "restart": cmd_restart,
+        "extension": cmd_extension, "frontend": cmd_frontend, "client": cmd_client, "update": cmd_update,
+        "restart": cmd_restart, "launch": cmd_launch, "keep": cmd_keep,
     }[args.command](args)
 
 

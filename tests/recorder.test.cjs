@@ -66,6 +66,22 @@ test("video without dictation has no microphone track in its guide", () => {
   assert.deepEqual(JSON.parse(sent).payload.context.records[1].payload.clips[0].audio, []);
 });
 
+test("a browser clip names its tab source and its single mixed audio stream", () => {
+  const name = "Screen-tab-mic-system-mix-0123456789abcdef.webm";
+  const sidecar = { ...file, name: "System-audio-0123456789abcdef.txt", mimeType: "text/plain",
+    attachmentId: "pending-2", contextId: "file_2" };
+  const sent = screenContext(frame({
+    context: { version: 1, records: [{ ...file, name, mimeType: "video/webm" }, sidecar] },
+    attachments: [{ ...msg.attachments[0], name, mimeType: "video/webm" },
+      { id: "pending-2", name: sidecar.name, type: "file", mimeType: "text/plain" }]
+  }));
+  const out = JSON.parse(sent).payload;
+  const recording = out.context.records.at(-1);
+  assert.equal(recording.contextId, "sr_0123456789abcdef");
+  assert.deepEqual(recording.payload.clips, [{ file: name, source: "tab",
+    audio: ["Microphone and shared audio, mixed in one stream"], systemTranscriptFile: sidecar.name }]);
+});
+
 test("only a matching, attached transcript travels with its system track", () => {
   const sidecar = { ...file, mimeType: "text/plain", attachmentId: "pending-2", contextId: "file_2",
     name: "System-audio-9876543210abcdef.txt" };

@@ -7,7 +7,7 @@ This page holds the details behind the [README](../README.md): how the add-ons s
 - **The helper**, `python -m dat3uzzo serve`: a Python process on `127.0.0.1:47613`. It serves the add-on bundle at `/dat3uzzo.js`, speaks replies on `/speak`, answers settings on `/settings`, flips switches on `/ui`, and keeps T3 Code patched.
 - **The loader block** in T3 Code's page, between `<!-- dat3uzzo:start -->` and `<!-- dat3uzzo:end -->`. It sets `window.__DAT3UZZO__` (the port and the token), fetches `/dat3uzzo.js` and runs it as an inline script. The desktop window's Content-Security-Policy allows inline scripts and `http:` connections, but no script files from other origins. If the helper is down, the fetch fails quietly, retries for about 20 minutes, and T3 Code works as before.
 - **The bundle**: the switches script (`dat3uzzo/ui_control.js`) first, then each enabled `web/*.js` add-on as its own `<script>` element in its own error guard.
-- **The state folder**, `%LOCALAPPDATA%\dat3uzzo\` (`~/.local/share/dat3uzzo` elsewhere): `token`, `ui.json` (the switches), `origins.json`, `backups\`, `cache\` (saved audio), `client-patches.json`, `client-patch.json`, `client-patch\` (staged archives) and `dat3uzzo.log`.
+- **The state folder**, `%LOCALAPPDATA%\dat3uzzo\` (`~/.local/share/dat3uzzo` elsewhere): `token`, `ui.json` (the switches), `update.json` (self-update preference and last check/update records), `origins.json`, `backups\`, `cache\` (saved audio), `custom-frontend\` and `custom-frontend.json` (custom frontend mode), `client-patches.json`, `client-patch.json`, `client-patch\` (staged archives) and `dat3uzzo.log`.
 
 ## How it survives updates
 
@@ -22,6 +22,20 @@ T3 Code has two copies of its page, and the helper patches both:
 The helper checks both places every second. A desktop update replaces `server.asar`, and a server update adds a version folder. Either way the helper adds the loader block again within about a second. Right after a desktop update, the first window may open before the patch lands, so press Ctrl+R once.
 
 The read-aloud add-on finds replies through markers that T3 Code uses itself: `data-message-id`, `data-timeline-row-kind`, `data-assistant-citation-source`, and the Copy button's label. If a future T3 Code version renames them, the speaker button disappears and T3 Code still works. Check with `status` and the log.
+
+### Custom frontend mode
+
+On macOS the launcher checks the installed package version first and falls back to the bundle version. Stable 0.1.16 and Nightly 0.1.16-nightly.20261208.5927 introduced the native frontend menu. Current releases use Launch Services to open the app, including when a session already exists. The launcher shows setup instructions until the user approves the folder.
+
+For older Mac releases, the launcher from [#14](https://github.com/daTuzzo/daT3uzzo/pull/14) uses a separate keeper process. It passes the loader to the app through a private DevTools pipe and limits execution to T3 Code pages. Closing the pipe exits the app, so the keeper runs independently of helper restarts. The next launch checks the version again.
+
+T3 Code desktop supports loading a custom frontend folder through **View > Use Custom Frontend...** (`apps/desktop/src/app/DesktopCustomFrontend.ts`). That avoids modifying the installed app on macOS (signed `.app` bundles), Linux (read-only AppImages and root-owned deb packages under `/opt`), and Windows when opted in (`dat3uzzo/frontend.py`):
+
+- The helper looks for `server.asar` under `%LOCALAPPDATA%\Programs` on Windows and `app.asar` in T3 Code bundles under `/Applications` and `~/Applications` on macOS. On Linux it reads system installs, the current user's mounted T3 AppImage, or AppImage files in `~/Applications` and `~/.local/bin`. It uses `unsquashfs` to read an unmounted image without executing it. Use `--app <path>` or `DAT3UZZO_T3_APP` to select a specific install. If that path disappears, the helper keeps the last build.
+- **Extraction**: the helper extracts `apps/server/dist/client/` in pure Python into `<state folder>/custom-frontend/`, copying any unpacked client files from `app.asar.unpacked` (such as macOS fonts) as real files inside the folder because T3 Code's `ElectronProtocol.ts` requires `realPath` to stay inside the approved folder.
+- **Loader and CSP**: the helper inserts the same loader block (`patcher.loader_block`) into `custom-frontend/index.html`. In T3 Code's `ElectronProtocol.ts`, a custom frontend folder is served at `t3code://app` with the same Content-Security-Policy as the bundled client (`script-src` allows `'unsafe-inline'`, `connect-src` allows `http:` and `ws:`), so the loader's fetch to `http://127.0.0.1:<port>/dat3uzzo.js` and its inline script work without change.
+- **Trust dialog and updates**: the helper never writes T3 Code's `desktop-settings.json` (it reads it read-only to report status). The user approves the folder once with **Trust and Use**. While `serve` runs, `frontend.watch` watches the installed app and rebuilds `custom-frontend/` whenever the T3 Code version or loader block changes, writing all asset files first and replacing `index.html` last so T3 Code's watcher reloads cleanly.
+- **Off switches and recovery**: `ui.json` (`"enabled": false`), `python -m dat3uzzo ui off`, and the Settings switches all disable add-ons in custom frontend mode because the helper checks `ui.json` on every `/dat3uzzo.js` request. If the custom page itself ever fails to load, **View > Restore Bundled Frontend** in T3 Code's native menu switches back to the built-in client.
 
 ### Stable and Nightly on Windows
 
@@ -183,7 +197,18 @@ A process that T3 Code starts, for example an agent's shell, runs in T3 Code's j
 - `client status`: each patch's status, the installed version and kind, the staged archive, the backups, the last build, the newest tag and each build ahead, the staged builds, and the last version seen running.
 - `client rebuild`: build the staged archive for the installed version now, in the foreground.
 - `client apply` and `client restore`: wait until T3 Code closes, then swap. They do not open T3 Code.
+- `update` and `update --check`: check for or apply a daT3uzzo self-update from `origin/<default branch>`.
 - `restart`: restart the helper itself. T3 Code is not touched.
+
+## Updating daT3uzzo (`dat3uzzo/updater.py`)
+
+Self-updates track `origin/<default branch>` in the clone without release tags. State is stored in `update.json` (`auto_update`, `last_check`, and `last_update`), separate from `ui.json` so the emergency off switch stays independent.
+
+- **Manual and HTTP controls**: Settings > General > daT3uzzo calls token-authenticated endpoints (`/update/state`, `/update/check`, `/update/apply`, `/update/auto`). Checks and applies run on a background thread so the helper's event loop stays responsive.
+- **Refusal checks**: before pulling, the updater checks for an in-progress Git merge/rebase/cherry-pick, modified or staged files, untracked files, a detached HEAD or non-default branch, and local commits ahead of `origin/<default branch>`. Any of these refuses the update with every reason listed, without touching the working tree.
+- **Dependencies and preflight**: after `git merge --ff-only`, it checks `git diff --name-only` between the old and new commits. It reinstalls Python packages into `.venv` if `requirements.txt` changed, runs `npm ci --ignore-scripts` in `dat3uzzo/` if `dat3uzzo/package-lock.json` changed, and runs a quick import check (`import dat3uzzo, dat3uzzo.server, dat3uzzo.__main__`) before stopping the running helper. If any step fails, the failure is recorded in `update.json` and the helper stays running on its previous code.
+- **Helper restart**: from inside the helper, the updater saves a `restarting` record to `update.json` and launches `python -m dat3uzzo restart` as a detached process. That process stops the old helper via `/shutdown` and starts the new helper through the existing Startup shortcut or WMI path (`start_detached`). When the new helper starts, `on_helper_started` marks the record `updated`.
+- **Automatic updates**: off by default. When enabled, `updater.watch` checks on a T3 Code update event (from `patcher.watch` and `client_patch.after_update`, debounced) and every 24 hours. Before applying, it checks that no add-on is busy (screen recorder lock, active read-aloud stream, active voice dictation or training, or client patch build/restart). If busy, it defers and retries once idle.
 
 ## T3 Code on another machine
 
@@ -232,5 +257,5 @@ The first release of this project was called t3-read-aloud. `install` moves such
 - **A userscript with `GM_xmlhttpRequest`**: rejected. That request comes from the extension, so the helper could not see which page asked.
 - **The token pasted into the userscript**: rejected. A copy would sit in the browser's extension storage, and a removed origin would keep it.
 - **Every loopback origin gets the token**: rejected. Any local dev server page could then take it.
-- **Patching the macOS app, the Linux AppImage or the deb**: rejected. macOS seals `app.asar` with the app's code signature, the AppImage is read-only, and the deb is owned by root.
+- **Patching the macOS app, the Linux AppImage or the deb in place**: rejected. macOS seals `app.asar` with the app's code signature, the AppImage is read-only, and the deb is owned by root. Instead, custom frontend mode extracts the installed client into a separate folder that T3 Code loads after the user's one-time **Trust and Use** approval.
 - **Client patches on by default**: rejected. A build needs Git, Node.js and a clone of T3 Code's repo, so a new install starts with none.

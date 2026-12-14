@@ -26,7 +26,7 @@ from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
-from . import audio_cache, client_patch, config, origins, patcher, phone, tts, ui, voice_input
+from . import audio_cache, client_patch, config, frontend, origins, patcher, phone, tts, ui, updater, voice_input
 from .cleanup import pieces, prepare, ramp, short_first
 from .realtime import RATE
 from .spoken_numbers import speak_numbers
@@ -39,6 +39,7 @@ log = logging.getLogger("dat3uzzo")
 STORE = tts_keys.KeyStore()  # the separate read-aloud keys, in the system key store
 STOP = asyncio.Event()
 TOKEN = ""
+active_speaks = 0
 _REFUSED: dict[tuple[str, str], float] = {}  # (origin, path) -> when the last refusal was logged
 
 
@@ -50,9 +51,9 @@ def _response(status: HTTPStatus, body: bytes, content_type: str) -> Response:
     return Response(status.value, status.phrase, headers, body)
 
 
-def web_bundle() -> bytes:
+def web_bundle(*, local: bool = True) -> bytes:
     """The daT3uzzo control script, plus each enabled web/*.js add-on in its own error guard (ui.py)."""
-    return ui.bundle()
+    return ui.bundle(local=local)
 
 
 def _switched_off(mod_id: str) -> Response | None:
@@ -95,7 +96,7 @@ def process_request(connection: ServerConnection, request: Request) -> Response 
 def _route(url, verdict: str) -> Response | None:
     if url.path == "/dat3uzzo.js":
         try:
-            body = web_bundle()
+            body = web_bundle(local=verdict != "allowed")
         except OSError:
             return _response(HTTPStatus.NOT_FOUND, b"", "text/plain")
         if verdict == "allowed":  # the userscript or the extension on an allowed origin: no patched page
@@ -138,6 +139,33 @@ def _route(url, verdict: str) -> Response | None:
                              "application/json")
         started, message = client_patch.request_restart()
         log.info("client restart requested: %s", message)
+        status = HTTPStatus.ACCEPTED if started else HTTPStatus.CONFLICT
+        return _response(status, json.dumps({"ok": started, "message": message}).encode(), "application/json")
+    if url.path in ("/update/state", "/update/check", "/update/apply", "/update/auto"):
+        if not _token_ok(url.query):
+            return _response(HTTPStatus.FORBIDDEN, b"forbidden\n", "text/plain")
+        if url.path == "/update/state":
+            return _response(HTTPStatus.OK, json.dumps(updater.view()).encode(), "application/json")
+        if url.path == "/update/auto":
+            raw = (parse_qs(url.query).get("on") or [None])[0]
+            if raw is None:
+                return _response(HTTPStatus.BAD_REQUEST, b"missing on=0|1\n", "text/plain")
+            try:
+                on = ui.parse_flag(raw)
+            except ValueError as e:
+                return _response(HTTPStatus.BAD_REQUEST, f"{e}\n".encode(), "text/plain")
+            try:
+                updater.set_auto_update(on)
+            except OSError as e:
+                log.warning("update.json write failed: %s", e)
+                return _response(HTTPStatus.INTERNAL_SERVER_ERROR, b"could not save update.json\n", "text/plain")
+            return _response(HTTPStatus.OK, json.dumps(updater.view()).encode(), "application/json")
+        if url.path == "/update/check":
+            started, message = updater.request_check()
+            status = HTTPStatus.ACCEPTED if started else HTTPStatus.CONFLICT
+            return _response(status, json.dumps({"ok": started, "message": message}).encode(), "application/json")
+        started, message = updater.request_apply()
+        log.info("update apply requested: %s", message)
         status = HTTPStatus.ACCEPTED if started else HTTPStatus.CONFLICT
         return _response(status, json.dumps({"ok": started, "message": message}).encode(), "application/json")
     if url.path in ("/dictation", "/screen-recorder"):
@@ -184,6 +212,15 @@ async def handler(ws: ServerConnection) -> None:
     if path == "/settings":
         await settings_handler(ws)
         return
+    global active_speaks
+    active_speaks += 1
+    try:
+        await _speak_handler(ws)
+    finally:
+        active_speaks = max(0, active_speaks - 1)
+
+
+async def _speak_handler(ws: ServerConnection) -> None:
     try:
         msg = json.loads(await asyncio.wait_for(ws.recv(), 10))
     except (asyncio.TimeoutError, ConnectionClosed, ValueError):
@@ -419,17 +456,23 @@ async def run() -> None:
     for version, outcome in patcher.patch_all(home, block).items():
         log.info("patch %s: %s", version, outcome)
     (config.data_dir() / "helper.pid").write_text(str(os.getpid()), encoding="utf-8")
+    updater.on_helper_started()
     async with serve(handler, config.HOST, config.PORT, process_request=process_request,
                      max_size=2**20, ping_interval=20, ping_timeout=60):
-        watcher = asyncio.create_task(patcher.watch(home, block))
-        client_switch = asyncio.create_task(client_patch.watch())
+        watcher = asyncio.create_task(patcher.watch(home, block, on_t3_update=updater.notify_t3_update))
+        # The watcher checks immediately in a worker thread. Serve the helper during extraction.
+        frontend_watcher = asyncio.create_task(frontend.watch(block, on_t3_update=updater.notify_t3_update))
+        client_switch = asyncio.create_task(client_patch.watch(on_t3_update=updater.notify_t3_update))
         relay = asyncio.create_task(phone.watch())
+        auto_updater = asyncio.create_task(updater.watch())
         try:
             await STOP.wait()
         finally:
             watcher.cancel()
+            frontend_watcher.cancel()
             client_switch.cancel()
             relay.cancel()
+            auto_updater.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await relay
     log.info("stopped")
