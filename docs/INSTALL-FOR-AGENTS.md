@@ -43,7 +43,9 @@ A version folder name ending in `-nightly.<date>.<n>` is Nightly, any other is S
 
 If there is no desktop app on Windows and no version folder, T3 Code is not installed here. Stop and tell the user.
 
-On macOS and Linux, daT3uzzo patches only the page that the T3 server sends to browsers. The desktop window there is not patched. Tell the user this before you go on.
+On macOS, also look for the desktop app: `ls -d /Applications/T3\ Code*.app ~/Applications/T3\ Code*.app 2>/dev/null`. "T3 Code (Beta).app" is Stable and "T3 Code (Nightly).app" is Nightly. The macOS app is not patched: it gets the add-ons when it is opened with the daT3uzzo launcher. Tell the user this before you go on.
+
+On Linux, daT3uzzo patches only the page that the T3 server sends to browsers. The desktop window there is not patched. Tell the user this before you go on.
 
 ## 2. Check Python
 
@@ -82,7 +84,9 @@ python3 -m venv .venv
 
 `install` patches T3 Code's page, adds the Windows Startup shortcut and the two desktop switch shortcuts (Windows only), and starts the helper. Running it again is safe.
 
-On macOS and Linux there is no autostart. Tell the user to start the helper at login with `<folder>/.venv/bin/python -m dat3uzzo serve`, for example from their desktop's autostart settings.
+On macOS, `install` also writes the launcher app `~/Applications/T3 Code with daT3uzzo.app`. Do not quit T3 Code yourself, and do not run `launch`: you may be running inside T3 Code. Tell the user to quit T3 Code (Cmd+Q) and open **T3 Code with daT3uzzo** from `~/Applications`, and to open T3 Code that way from now on, also after it updates itself. The launcher starts the helper.
+
+On Linux there is no autostart. Tell the user to start the helper at login with `<folder>/.venv/bin/python -m dat3uzzo serve`, for example from their desktop's autostart settings.
 
 ## 4. Verify
 
@@ -91,6 +95,7 @@ Run `status` from the daT3uzzo folder (`.venv\Scripts\python -m dat3uzzo status`
 - `helper:     running, pid <n> (port 47613)`
 - `desktop:    Nightly <version> in ...: patched` or `Stable ...: patched` (Windows desktop app only)
 - `server:     <version>: patched` for each version folder
+- `launcher:   .../T3 Code with daT3uzzo.app` (macOS only). `desktop:` says `running with the add-ons` once the user has opened T3 Code with the launcher.
 - `key openai:     T3 Code value` or `T3 Code reference`. `missing` means the user has no OpenAI key saved in T3 Code yet.
 
 Then check the helper over HTTP:

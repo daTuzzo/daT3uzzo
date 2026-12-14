@@ -126,11 +126,31 @@ Then press **Ctrl+R** in T3 Code once.
 
 Check it with `.venv\Scripts\python -m dat3uzzo status`.
 
+## Install on macOS (2 minutes)
+
+You need T3 Code (Stable or Nightly) in `/Applications` or `~/Applications`, Python 3.11 or later, and Git.
+
+```
+git clone https://github.com/daTuzzo/daT3uzzo
+cd daT3uzzo
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m dat3uzzo install
+```
+
+Then quit T3 Code (Cmd+Q) and open **T3 Code with daT3uzzo** from `~/Applications`. If T3 Code is still open, the launcher asks whether to quit it and open it again. Keep the launcher in the Dock and open T3 Code with it from now on.
+
+macOS seals the files in T3 Code.app with its code signature, so nothing in the app is changed. The launcher opens the app on a private DevTools pipe and adds the loader to each T3 Code page while the app runs ([how](docs/HOW-IT-WORKS.md#the-desktop-app-on-macos)). Two things to know:
+- T3 Code opened another way (its own Dock icon, or after it updates itself) has no add-ons. After an update, a notification says so: quit T3 Code and open the launcher again.
+- The launcher's small helper process stays while T3 Code runs. If you end it, T3 Code quits as well, as with Cmd+Q.
+
+Check it with `.venv/bin/python -m dat3uzzo status`. The screen recorder is for Windows only.
+
 ### The key for read-aloud
 
 Read-aloud uses the OpenAI key that you save in T3 Code for dictation. In T3 Code, open **Settings > Voice**, choose OpenAI and save your key. T3 Code keeps it in `~/.t3/userdata/secrets/`, and the helper reads it from there for each request. A key saved as a 1Password reference also works when the 1Password CLI (`op`) is installed.
 
-To use another service, or a key only for read-aloud, open **Settings > Voice > Read aloud** and save a separate key there. The helper keeps it in Windows Credential Manager. The page never shows a saved key again.
+To use another service, or a key only for read-aloud, open **Settings > Voice > Read aloud** and save a separate key there. The helper keeps it in Windows Credential Manager (the Keychain on macOS). The page never shows a saved key again.
 
 ### Let an agent install it
 
@@ -151,9 +171,9 @@ T3 Code has two copies of its page. The desktop app serves one from inside its `
 | Browser, T3 server on the same PC | Yes | Headless Chrome on `http://127.0.0.1:3773`: the page came with the loader block, the add-ons loaded, and `/settings` answered. |
 | Browser, T3 server on another machine | Yes, with setup | Stand-in pages and headless Chrome: an allowed origin loads the add-ons, a refused origin gets nothing. Needs `allow-origin` and the userscript or the browser extension, see [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#t3-code-on-another-machine). |
 | Hosted app `https://app.t3.codes` | Should work, not tested | It sends no Content-Security-Policy, so the userscript can run there. Same setup as another machine. |
-| Desktop app, macOS | No | macOS seals the app's files with its code signature. Use a browser with the userscript. |
+| Desktop app, macOS | Yes, opened with the launcher | On a Mac with T3 Code 0.1.15 Stable and macOS 15.6: a separate test copy of the app, opened by the launcher's code, loaded the add-ons on `t3code://app`, and macOS held the app itself responsible for its permissions. The app's files stay unchanged. |
 | Desktop app, Linux | No | The AppImage is read-only, and the deb installs as root. Use the browser. |
-| Browser, T3 server on Linux or macOS | Should work, not tested | The page patch and the helper are plain Python, and the unit tests run on Linux in CI. Nobody has run the helper with a real T3 Code on Linux or macOS yet. There is no autostart: start it at login with `python -m dat3uzzo serve`. |
+| Browser, T3 server on Linux or macOS | Should work, not tested | The page patch and the helper are plain Python, and the unit tests run on Linux in CI and on macOS. Nobody has run the helper with a real T3 server on Linux yet. There is no autostart: start it at login with `python -m dat3uzzo serve`. On macOS the desktop app runs its own server from inside the app, so there is no server page to patch: use the launcher. |
 | T3 Code mobile app | Optional [desktop relay](docs/HOW-IT-WORKS.md#phone-dictation) | Use the T3 microphone with the paired PC. With chat routing on, tap **Voice** on a sent message. |
 | Phone browser | No desktop helper | A phone's `127.0.0.1` is the phone. |
 
@@ -252,7 +272,7 @@ So that the patched page stays after an update:
 .venv\Scripts\python -m dat3uzzo uninstall
 ```
 
-It stops the helper, puts back T3 Code's original files, removes the Startup and desktop shortcuts, and asks before it deletes the saved audio (`--keep-cache` keeps it). When a client patch is swapped in, close T3 Code first. Then press Ctrl+R in T3 Code and delete the folder.
+It stops the helper, puts back T3 Code's original files, removes the Startup and desktop shortcuts (the launcher app on macOS), and asks before it deletes the saved audio (`--keep-cache` keeps it). When a client patch is swapped in, close T3 Code first. Then press Ctrl+R in T3 Code and delete the folder.
 
 ## Privacy and safety
 

@@ -32,8 +32,8 @@ INTEGRITY_FUSE_INDEX = 4  # EnableEmbeddedAsarIntegrityValidation
 COMMENT_LINE = re.compile(r"(?m)^[ \t]*//[^\n]*\n")
 
 
-NOT_PATCHED = ("this OS's desktop app is not patched: macOS seals the app's files with its signature, and Linux "
-               "installs it read-only (AppImage) or as root (deb). Use a browser with the userscript (README).")
+NOT_PATCHED = ("this OS's desktop app is not patched: Linux installs it read-only (AppImage) or as root (deb). "
+               "Use a browser with the userscript (README).")
 
 
 PATCH_DESKTOP = os.name == "nt"  # see NOT_PATCHED; tests on other systems turn it on for their fakes

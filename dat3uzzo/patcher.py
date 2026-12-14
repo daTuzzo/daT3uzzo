@@ -44,20 +44,25 @@ def one_block(text: str, pattern: re.Pattern, first: str, rest=lambda m: "") -> 
     return pattern.sub(swap, text)
 
 
-def loader_block(port: int, token: str) -> str:
+def loader_script(port: int, token: str) -> str:
     # The desktop window's Content-Security-Policy allows inline scripts and http: connections, but
     # no script files from other origins. So the loader fetches the script text and runs it inline.
     # If the helper is down, the fetch fails quietly and T3 Code works as before.
     # The helper can start after T3 Code (at logon it often does), so a failed fetch retries:
     # after 2, 4, 8, 16 s, then every 30 s, for about 20 minutes.
     return (
-        f"{START}<script>(function(){{window.__DAT3UZZO__={{port:{port},token:\"{token}\"}};var n=0;"
+        f"(function(){{window.__DAT3UZZO__={{port:{port},token:\"{token}\"}};var n=0;"
         f"function go(){{fetch(\"http://127.0.0.1:{port}/dat3uzzo.js\",{{cache:\"no-store\"}})"
         f".then(function(r){{if(!r.ok)throw 0;return r.text()}}).then(function(c){{"
         f"var s=document.createElement(\"script\");s.textContent=c;document.head.appendChild(s)}})"
         f".catch(function(){{if(++n<44)setTimeout(go,Math.min(2000*Math.pow(2,n-1),30000))}})}}"
-        f"try{{go()}}catch(e){{}}}})();</script>{END}"
+        f"try{{go()}}catch(e){{}}}})();"
     )
+
+
+def loader_block(port: int, token: str) -> str:
+    """The loader as the page patch puts it before </head>: one marked inline script."""
+    return f"{START}<script>{loader_script(port, token)}</script>{END}"
 
 
 def index_files(t3_home: Path) -> list[Path]:

@@ -23,6 +23,21 @@ The helper checks both places every second. A desktop update replaces `server.as
 
 The read-aloud add-on finds replies through markers that T3 Code uses itself: `data-message-id`, `data-timeline-row-kind`, `data-assistant-citation-source`, and the Copy button's label. If a future T3 Code version renames them, the speaker button disappears and T3 Code still works. Check with `status` and the log.
 
+### The desktop app on macOS
+
+macOS seals every file in `T3 Code.app` with the app's code signature, so the Windows patch has no macOS counterpart. The page comes from `Contents/Resources/app.asar` inside the app, and the app's own server runs from the same archive, so there is no page on disk to patch either. Electron ignores `NODE_OPTIONS=--require` in a packaged app ("Most NODE_OPTIONs are not supported in packaged apps").
+
+Chromium's DevTools pipe works instead. `python -m dat3uzzo launch` (or the launcher app, which runs `launch --ask`) starts a small keeper process, `python -m dat3uzzo keep`, that opens the app's executable with `--remote-debugging-pipe`:
+
+- The app reads DevTools commands from its file descriptor 3 and answers on 4. Only the keeper holds those pipes. No port opens, so no other program and no web page can connect.
+- The keeper asks for `Target.setAutoAttach` with `waitForDebuggerOnStart`. Each new page waits until the keeper has sent `Page.enable` and `Page.addScriptToEvaluateOnNewDocument` with the loader, then runs. Other targets are released at once. If anything fails, the page is still released, without add-ons.
+- The registered script runs the same loader as the Windows page patch, only on `t3code://app/` (and `t3code-dev://app/`) and only when the page has no loader yet. The helper's Origin check already accepts `t3code://app`.
+- The keeper spawns the app with `posix_spawn` and responsibility disclaimed, as Launch Services does. macOS then asks for the microphone on behalf of T3 Code. Without it, macOS would ask on behalf of the launcher or the terminal: in the test, the running T3 Code (the shell's ancestor) was held responsible for the test copy. The child gets exactly descriptors 0 to 4 (`POSIX_SPAWN_CLOEXEC_DEFAULT`) in a new session.
+- The app quits when the pipe closes ("Connection terminated while reading from pipe", then `before-quit`). So the keeper lives exactly as long as the app, ignores SIGHUP and SIGINT, and does nothing but this. The helper is a separate process: restarting it does not touch the app.
+- An update quits the app, and its installer opens the new version through Launch Services, without the keeper. The keeper watches for that for a minute after the app quits and shows a notification.
+
+`launch` refuses while T3 Code runs without the keeper, because a second copy would only hand over to the first one. With `--ask` it offers to quit T3 Code (as Cmd+Q does) and open it again. `install` writes the launcher app to `~/Applications/T3 Code with daT3uzzo.app` with `osacompile` and gives it T3 Code's icon. The keeper's state is in `mac-launcher.json` and its log in `mac-launcher.log`, both in the state folder.
+
 ### Stable and Nightly on Windows
 
 T3 Code's packaging (`scripts/build-desktop-artifact.ts` in its repo) names the Nightly app "T3 Code (Nightly)" and the Stable app "T3 Code (Beta)". Both builds have the app id `com.t3tools.t3code`, and the per-user installer names the install folder after the app's package name, `t3code`. So both install to `%LOCALAPPDATA%\Programs\t3code`, one at a time. `status` prints which one it found. Both use the same T3 home.
@@ -233,4 +248,8 @@ The first release of this project was called t3-read-aloud. `install` moves such
 - **The token pasted into the userscript**: rejected. A copy would sit in the browser's extension storage, and a removed origin would keep it.
 - **Every loopback origin gets the token**: rejected. Any local dev server page could then take it.
 - **Patching the macOS app, the Linux AppImage or the deb**: rejected. macOS seals `app.asar` with the app's code signature, the AppImage is read-only, and the deb is owned by root.
+- **macOS: a launcher on the DevTools pipe**: chosen. It changes no file in the app, and only the keeper can talk to the app.
+- **macOS: `NODE_OPTIONS=--require` with an Electron main-process hook**: rejected. Electron ignores it in packaged apps.
+- **macOS: `--remote-debugging-port`**: rejected. Every program on the Mac could connect to the port without a password and control T3 Code.
+- **macOS: a re-signed copy of the app**: rejected. macOS would ask for the microphone and the Keychain again after each update, and the copy would not update itself.
 - **Client patches on by default**: rejected. A build needs Git, Node.js and a clone of T3 Code's repo, so a new install starts with none.

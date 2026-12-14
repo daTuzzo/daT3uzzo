@@ -6,7 +6,8 @@ python -m dat3uzzo deny-origin <url>      take that back
 python -m dat3uzzo origins                the allowed origins, the userscript and the extension
 python -m dat3uzzo extension              write the browser extension folder
 python -m dat3uzzo client status|rebuild|apply|restore    client patches (debugging; the helper does it all)
-python -m dat3uzzo restart                the helper itself: stop it, start it outside any process tree"""
+python -m dat3uzzo restart                the helper itself: stop it, start it outside any process tree
+python -m dat3uzzo launch [--ask]         macOS: open T3 Code's desktop app with the add-ons"""
 from __future__ import annotations
 
 import argparse
@@ -157,14 +158,26 @@ def cmd_status(_args) -> int:
         print(f"key {provider + ':':12}T3 Code {t3 or 'n/a'}, separate key {own}")
     saved = audio_cache.stats()
     print(f"saved audio: {saved['bytes'] / 1e6:.0f} MB of {saved['cap'] / 1e6:.0f} MB, {saved['pieces']} pieces")
-    print(f"autostart:  {'yes' if STARTUP_LINK.exists() else 'no'}")
+    if sys.platform == "darwin":
+        print("autostart:  the launcher starts the helper with T3 Code")
+    else:
+        print(f"autostart:  {'yes' if STARTUP_LINK.exists() else 'no'}")
     if migrate.pending():
         print("migration:  parts of the first release (t3-read-aloud) are left; run install again")
     block = patcher.loader_block(config.PORT, config.token())
     for asar in desktop.find_asars():
         version = client_patch.archive_version(asar) or "unknown version"
         print(f"desktop:    {desktop.channel(asar)} {version} in {asar.parent.parent}: {desktop.state(asar, block)}")
-    if os.name != "nt":
+    if sys.platform == "darwin":
+        from . import mac_launch
+        running = mac_launch.read_state()
+        for app in mac_launch.find_apps():
+            served = running and running.get("app") == str(app)
+            print(f"desktop:    {mac_launch.channel(app)} {mac_launch.version(app)} in {app}: "
+                  f"{'running with the add-ons, pid ' + str(running['app_pid']) if served else 'add-ons load when the launcher opens it'}")
+        launcher = mac_launch.launcher_path()
+        print(f"launcher:   {launcher if launcher.exists() else 'not written; run install'}")
+    elif os.name != "nt":
         print(f"desktop:    {desktop.NOT_PATCHED}")
     allowed = origins.load()
     print(f"origins:    {len(allowed)} allowed{': ' + ', '.join(allowed) if allowed else ''}")
@@ -283,6 +296,54 @@ def cmd_extension(_args) -> int:
     return 0
 
 
+def cmd_launch(args) -> int:
+    """macOS: open T3 Code with the add-ons. --ask: the launcher app, which answers with dialogs."""
+    if sys.platform != "darwin":
+        print("launch is for macOS. On Windows the desktop app is patched; see install.", file=sys.stderr)
+        return 2
+    from . import mac_launch
+
+    def fail(text: str) -> int:
+        print(text, file=sys.stderr)
+        if args.ask:
+            mac_launch.tell(text)
+        return 1
+    apps = [Path(a) for a in args.args] if args.args else mac_launch.find_apps()
+    if not apps or not mac_launch.bundle_info(apps[0]):
+        return fail("T3 Code is not installed in /Applications or ~/Applications.")
+    app = apps[0]
+    if mac_launch.read_state():
+        subprocess.run(["open", "-b", mac_launch.BUNDLE_ID], check=False)  # already served: bring it up
+        print("T3 Code already runs with the add-ons.")
+        return 0
+    if mac_launch.is_running():
+        text = "T3 Code is open without the add-ons. Quit it and open it again with them?"
+        if not args.ask:
+            return fail(text.split(" Quit")[0] + " Quit it (Cmd+Q), then run launch again.")
+        if not mac_launch.ask(text, "Quit and reopen"):
+            return 1
+        if not mac_launch.quit_app():
+            return fail("T3 Code did not quit. Quit it yourself, then open the launcher again.")
+    if not health() and not start_detached():
+        print("helper: did not start; the add-ons load once it runs (see the log)", file=sys.stderr)
+    keeper = mac_launch.start_keeper(app)
+    if keeper is None:
+        return fail(f"T3 Code did not start. See {config.data_dir() / 'mac-launcher.log'}.")
+    print(f"T3 Code {mac_launch.version(app)} started with the add-ons (keeper pid {keeper}).")
+    return 0
+
+
+def cmd_keep(args) -> int:
+    """Internal: the process that holds T3 Code's DevTools pipe (mac_launch.keep)."""
+    if len(args.args) != 1 or sys.platform != "darwin":
+        print("keep is internal: use launch", file=sys.stderr)
+        return 2
+    from . import mac_launch
+    import logging
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    return mac_launch.keep(Path(args.args[0]))
+
+
 def cmd_patch(_args) -> int:
     block = patcher.loader_block(config.PORT, config.token())
     for asar in desktop.find_asars():
@@ -312,6 +373,14 @@ def cmd_install(args) -> int:
         print(f"autostart: {STARTUP_LINK}")
         for link in add_ui_shortcuts():
             print(f"shortcut:  {link}")
+    elif sys.platform == "darwin":
+        from . import mac_launch
+        apps = mac_launch.find_apps()
+        try:
+            print(f"launcher:  {mac_launch.write_launcher(apps[0] if apps else None)}")
+        except (OSError, subprocess.CalledProcessError) as e:
+            print(f"launcher:  not written: {e}", file=sys.stderr)
+        print("autostart: the launcher starts the helper when it opens T3 Code")
     else:  # the Startup folder and .lnk shortcuts are Windows only
         print("autostart: Windows only. Start the helper at login with: python -m dat3uzzo serve")
     if health():
@@ -321,7 +390,11 @@ def cmd_install(args) -> int:
     else:
         print("helper: did not start; see the log")
         return 1
-    print("Reload T3 Code (Ctrl+R) once. Updates are patched automatically from now on.")
+    if sys.platform == "darwin":
+        print(f"Quit T3 Code, then open it with \"{mac_launch.LAUNCHER_NAME[:-4]}\" in ~/Applications "
+              "(or run python -m dat3uzzo launch). Open it that way each time, also after T3 Code updates itself.")
+    else:
+        print("Reload T3 Code (Ctrl+R) once. Updates are patched automatically from now on.")
     if kept:
         print(f"migration: {len(kept)} old entries stayed in {migrate.old_dir()}; see the lines above")
     return 0
@@ -349,6 +422,12 @@ def cmd_uninstall(args) -> int:
         print("autostart: removed")
         remove_ui_shortcuts()
         print(f"shortcuts: removed {', '.join(UI_LINKS.values())}")
+    elif sys.platform == "darwin":
+        from . import mac_launch
+        if mac_launch.remove_launcher():
+            print(f"launcher:  removed {mac_launch.launcher_path()}")
+        if mac_launch.read_state():
+            print("T3 Code still runs with the add-ons until you quit it.")
     cmd_unpatch(args)
     remove_cache(args.keep_cache)
     print("Reload T3 Code (Ctrl+R) to drop the buttons.")
@@ -379,14 +458,16 @@ def main() -> int:
     ap = argparse.ArgumentParser(prog="python -m dat3uzzo")
     ap.add_argument("command", nargs="?", default="serve",
                     choices=["serve", "install", "uninstall", "status", "patch", "unpatch", "ui",
-                             "allow-origin", "deny-origin", "origins", "extension", "client", "restart"])
+                             "allow-origin", "deny-origin", "origins", "extension", "client", "restart",
+                             "launch", "keep"])
     ap.add_argument("args", nargs="*", help="for ui: on, off, status, or mod <id> on|off; "
                                             "for allow-origin and deny-origin: the page's URL; "
                                             "for client: status, rebuild, apply or restore")
     ap.add_argument("--hold", type=float, default=0, help=argparse.SUPPRESS)
     ap.add_argument("--keep-cache", action="store_true", help="for uninstall: keep the saved audio")
+    ap.add_argument("--ask", action="store_true", help="for launch: answer with dialogs (the launcher app)")
     args = ap.parse_args()
-    if args.args and args.command not in ("ui", "allow-origin", "deny-origin", "client"):
+    if args.args and args.command not in ("ui", "allow-origin", "deny-origin", "client", "launch", "keep"):
         ap.error(f"{args.command} takes no arguments")
     if args.command not in ("install", "uninstall") and migrate.first_run():
         # Any other command would create new state files (a token, client-patches.json) that the
@@ -399,6 +480,7 @@ def main() -> int:
         "status": cmd_status, "patch": cmd_patch, "unpatch": cmd_unpatch, "ui": cmd_ui,
         "allow-origin": cmd_origin, "deny-origin": cmd_origin, "origins": cmd_origins,
         "extension": cmd_extension, "client": cmd_client, "restart": cmd_restart,
+        "launch": cmd_launch, "keep": cmd_keep,
     }[args.command](args)
 
 
