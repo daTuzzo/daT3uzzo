@@ -183,6 +183,12 @@ def _ffmpeg_preview(key: str) -> str | None:
 
 def preview(key):
     plat = _platform()
+    if plat == "macos" and key.startswith("window-"):
+        match = _X11_WINDOW_KEY_RE.fullmatch(key)  # the same window-<id>-<pid> shape
+        if not match or not int(match.group(1)):
+            return None
+        from . import mac_capture
+        return mac_capture.shot(int(match.group(1)))
     if plat != "windows":
         return _ffmpeg_preview(key)
     kind, handle, *owner = key.split("-")

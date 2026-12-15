@@ -84,7 +84,7 @@ python3 -m venv .venv
 
 On macOS and Linux there is no autostart. Tell the user to start the helper at login with `<folder>/.venv/bin/python -m dat3uzzo serve`, for example from their desktop's autostart settings.
 
-On macOS the user can also open **T3 Code with daT3uzzo** in `~/Applications` or run `.venv/bin/python -m dat3uzzo launch`. Both start the helper. On releases before the menu, use this launcher for each session. Leave a running app alone until the user agrees to reopen it. After a T3 Code upgrade the same icon switches to the native folder setup. Verify with `.venv/bin/python -m dat3uzzo status`. Mac desktop recording needs FFmpeg and screen recording permission. System audio needs a loopback input.
+On macOS the user can also open **T3 Code with daT3uzzo** in `~/Applications` or run `.venv/bin/python -m dat3uzzo launch`. Both start the helper. On releases before the menu, use this launcher for each session. Leave a running app alone until the user agrees to reopen it. After a T3 Code upgrade the same icon switches to the native folder setup. Verify with `.venv/bin/python -m dat3uzzo status`. Mac desktop recording needs FFmpeg and screen recording permission. App windows and system audio also need the Xcode command line tools; `status` shows the `capture:` line. Do not run `xcode-select --install` yourself: it opens a system dialog for the user.
 
 ## 4. Verify
 
