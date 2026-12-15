@@ -12,12 +12,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 from websockets.exceptions import ConnectionClosed
 
-from . import config, ui
+from . import config, mac_capture, ui
 
 LIMIT = 300
 # Leave room for transcription and attachment limits, even with both AAC tracks.
@@ -50,6 +51,7 @@ _XWININFO_RE = re.compile(
 )
 _X11_DISPLAY_KEY_RE = re.compile(r"^display-\d+-(\d+)x(\d+)\+(\d+)\+(\d+)$")
 _X11_WINDOW_KEY_RE = re.compile(r"^window-(\d+)-\d+$")
+_MACOS_WINDOW_KEY_RE = re.compile(r"^window-(\d+)-(\d+)$")
 _WAYLAND_ERROR = "Screen recording is not supported on Linux Wayland. Use an X11 session."
 _MACOS_PERM_ERROR = (
     "Screen Recording permission is required. Enable it in "
@@ -257,6 +259,9 @@ def capabilities() -> dict | None:
     if plat == "macos":
         if not shutil.which("ffmpeg"):
             return None
+        if mac_capture.binary():
+            return {"sources": ["display", "window"], "systemAudio": True}
+        mac_capture.build_in_background()
         return {"sources": ["display"], "systemAudio": macos_loopback_device() is not None}
     if plat == "linux-x11":
         if not shutil.which("ffmpeg") or not shutil.which("xrandr"):
@@ -307,7 +312,7 @@ def _windows_sources(windows: bool) -> dict[str, str]:
     return choices
 
 
-def _macos_sources() -> dict[str, str]:
+def _macos_sources(windows: bool = False) -> dict[str, str]:
     exe = shutil.which("ffmpeg")
     if not exe:
         raise CaptureError("Install FFmpeg and restart the helper.")
@@ -331,6 +336,9 @@ def _macos_sources() -> dict[str, str]:
     choices: dict[str, str] = {}
     for pos, (_screen_num, dev_idx) in enumerate(screens):
         choices[f"display-{dev_idx}"] = "Main display" if pos == 0 else f"Display {pos + 1}"
+    if windows:
+        for item in mac_capture.windows():
+            choices[f"window-{item['id']}-{item['pid']}"] = item["title"] or item["app"]
     return choices
 
 
@@ -404,7 +412,7 @@ def sources(windows: bool) -> dict[str, str]:
     if plat == "windows":
         return _windows_sources(windows)
     if plat == "macos":
-        return _macos_sources()
+        return _macos_sources(windows)
     if plat == "linux-x11":
         return _linux_x11_sources(windows)
     if plat == "linux-wayland":
@@ -430,6 +438,9 @@ def target(choice: str, choices: dict[str, str]) -> str:
             raise CaptureError("Source unavailable. Restore it or choose another source.")
         return ("hwnd=" if kind == "window" else "hmonitor=") + handle
     if plat == "macos":
+        m = _MACOS_WINDOW_KEY_RE.fullmatch(choice)
+        if m and int(m.group(1)):
+            return f"scwindow={int(m.group(1))}"
         kind, _, rest = choice.partition("-")
         if kind != "display" or not rest.isdecimal():
             raise CaptureError("Source unavailable. Restore it or choose another source.")
@@ -450,6 +461,10 @@ def target(choice: str, choices: dict[str, str]) -> str:
 
 
 def app_details(choices):
+    if _platform() == "macos":
+        found = {f"window-{item['id']}-{item['pid']}": item for item in mac_capture.windows(icons=True)}
+        return {key: {"app": found[key]["app"], "icon": found[key]["icon"]}
+                for key in choices if key in found}
     try:
         from .screen_preview import app_info
     except (ImportError, AttributeError):
@@ -519,7 +534,7 @@ def _encode_args(path: Path, parts: int = 0) -> list[str]:
                     "-flush_packets", "1", "-f", "mpegts", str(path)]
 
 
-def capture_args(source: str, path: Path, parts: int = 0) -> list[str]:
+def capture_args(source: str, path: Path, parts: int = 0, size: tuple[int, int] | None = None) -> list[str]:
     if source.startswith(("hwnd=", "hmonitor=")):
         graph = (f"gfxcapture={source}:max_framerate=12:resize_mode=scale_aspect:display_border=1,"
                  f"hwdownload,format=bgra,{_SCALE_VF}")
@@ -533,6 +548,12 @@ def capture_args(source: str, path: Path, parts: int = 0) -> list[str]:
         # the real rate to the encoder.
         return ["-f", "avfoundation", "-capture_cursor", "1", "-framerate", "12",
                 "-i", f"{index}:none", "-vf", f"fps=12,{_SCALE_VF}", *_encode_args(path, parts)]
+    if source.startswith("scwindow="):
+        # mac_capture writes raw frames of a fixed size at 12 per second to FFmpeg's stdin.
+        if not source.removeprefix("scwindow=").isdecimal() or not size:
+            raise CaptureError("Source unavailable. Restore it or choose another source.")
+        return ["-f", "rawvideo", "-pix_fmt", "bgra", "-video_size", f"{size[0]}x{size[1]}",
+                "-framerate", "12", "-i", "pipe:0", "-vf", _SCALE_VF, *_encode_args(path, parts)]
     if source.startswith("x11display="):
         spec = source.removeprefix("x11display=")
         match = re.fullmatch(r"(\d+)x(\d+)\+(\d+)\+(\d+)", spec)
@@ -612,10 +633,46 @@ def _ffmpeg_system_track(folder: Path, plat: str, device: str, exe: str, seconds
                     f.truncate(size - 1)
 
 
+def _write_at_time(file, samples: bytes, start: float) -> None:
+    """Write 16 kHz s16le samples where they belong in time. A gap of silence stays silent."""
+    offset = min(int((time.monotonic() - start) * RATE), RATE * (LIMIT + 1)) - len(samples) // 2
+    if offset > file.tell() // 2 + RATE // 8:
+        file.seek(offset * 2)
+    file.write(samples)
+
+
+@contextlib.contextmanager
+def _native_system_track(folder: Path, start: float, exe: Path):
+    """System audio from ScreenCaptureKit through mac_capture, without a loopback device."""
+    proc = subprocess.Popen([str(exe), "audio"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, bufsize=0)
+
+    def pump(file):
+        pending = b""
+        while data := proc.stdout.read(RATE // 5):
+            data, pending = pending + data, b""
+            if len(data) % 2:
+                data, pending = data[:-1], data[-1:]
+            if file.tell() + len(data) <= RATE * 2 * (LIMIT + 1):
+                _write_at_time(file, data, start)
+
+    with (folder / "System.pcm").open("wb") as file:
+        reader = threading.Thread(target=pump, args=(file,), name="mac-system-audio", daemon=True)
+        reader.start()
+        try:
+            yield
+        finally:
+            _stop_feed(proc, then=lambda: reader.join(timeout=2))
+
+
 @contextlib.contextmanager
 def system_track(folder: Path, start: float, seconds: int = LIMIT):
     """Capture system audio as 16 kHz mono s16le PCM into System.pcm."""
     plat = _platform()
+    if plat == "macos" and (native := mac_capture.binary()):
+        with _native_system_track(folder, start, native):
+            yield
+        return
     if plat == "macos":
         exe = shutil.which("ffmpeg")
         if not exe:
@@ -693,7 +750,7 @@ def _startup_error(plat: str, err_path: Path) -> str:
     return "Screen recording is not supported on this platform or session."
 
 
-async def run_ffmpeg(exe: str, args: list[str]):
+async def run_ffmpeg(exe: str, args: list[str], stdin=None):
     err_file = None
     stderr = subprocess.DEVNULL
     if _platform() != "windows" and args:
@@ -702,12 +759,59 @@ async def run_ffmpeg(exe: str, args: list[str]):
             stderr = err_file
     try:
         return await asyncio.create_subprocess_exec(
-            exe, "-nostdin", "-v", "error", *args, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=stderr,
+            exe, "-nostdin", "-v", "error", *args,
+            stdin=subprocess.DEVNULL if stdin is None else stdin, stdout=subprocess.DEVNULL, stderr=stderr,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     finally:
         if err_file is not None:
             err_file.close()
+
+
+def _stop_feed(proc, then=None) -> None:
+    """End a mac_capture process, run `then` (a reader may still drain its output), close the pipe."""
+    if proc is None:
+        return
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.wait(timeout=2)
+    if then:
+        then()
+    with contextlib.suppress(OSError):
+        proc.stdout.close()
+
+
+async def _window_feed(folder: Path, source: str):
+    """Start mac_capture for one window. Returns the process and its frame size."""
+    exe = mac_capture.binary()
+    if not exe:
+        raise CaptureError("Source unavailable. Restore it or choose another source.")
+    err_path = folder / "capture.err"
+    with err_path.open("wb") as err_file:
+        proc = subprocess.Popen([str(exe), "video", source.removeprefix("scwindow=")],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err_file, bufsize=0)
+    reading = asyncio.ensure_future(asyncio.to_thread(mac_capture.read_size, proc.stdout))
+    try:
+        size = await asyncio.wait_for(asyncio.shield(reading), 8)
+    except TimeoutError:
+        size = None
+    if size:
+        return proc, size
+    _stop_feed(proc)  # ends a read still waiting
+    with contextlib.suppress(Exception):
+        await reading
+    err_text = ""
+    with contextlib.suppress(OSError):
+        err_text = err_path.read_bytes()[:4096].decode("utf-8", "replace")
+    if "permission" in err_text:
+        raise CaptureError(_MACOS_PERM_ERROR)
+    raise CaptureError("No video. The window closed or cannot be captured.")
 
 
 async def terminate(process):
@@ -840,7 +944,17 @@ async def record(ws, folder: Path, choice: str, mic: bool, system: bool, system_
     max_mic_bytes = (limit + 1 if parts else limit) * RATE * 2
     output = folder / ("v-%03d.ts" if parts else "screen.ts")
     first = folder / "v-000.ts" if parts else output
-    process = await run_ffmpeg(exe, capture_args(source, output, parts))
+    feed = size = None
+    try:
+        if source.startswith("scwindow="):
+            feed, size = await _window_feed(folder, source)
+        args = capture_args(source, output, parts, size)
+        process = await (run_ffmpeg(exe, args, stdin=feed.stdout) if feed else run_ffmpeg(exe, args))
+    except BaseException:
+        _stop_feed(feed)
+        raise
+    if feed:
+        feed.stdout.close()  # FFmpeg holds its own end. Its exit closes the pipe and ends the feed.
     tracks = []
     sent = 0
     pending = None
@@ -921,6 +1035,7 @@ async def record(ws, folder: Path, choice: str, mic: bool, system: bool, system_
                     audio.write(data)
         finally:
             await terminate(process)
+            _stop_feed(feed)
         if pending:
             await pending
         if warning:

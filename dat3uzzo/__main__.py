@@ -171,6 +171,10 @@ def cmd_status(_args) -> int:
             app, source = mac_launch.target()
             if app and mac_launch.legacy(app, source):
                 print("launcher:   use T3 Code with daT3uzzo or run python -m dat3uzzo launch")
+        from . import mac_capture
+        if mac_capture.supported():
+            print("capture:    " + ("app windows and system audio" if mac_capture.binary() else
+                                    "displays only; run install with the Xcode command line tools"))
     if migrate.pending():
         print("migration:  parts of the first release (t3-read-aloud) are left; run install again")
     block = patcher.loader_block(config.PORT, config.token())
@@ -502,6 +506,13 @@ def cmd_install(args) -> int:
             print(f"launcher:  {mac_launch.write_launcher(app)}")
         except (OSError, subprocess.SubprocessError) as e:
             print(f"launcher: {e}. Use python -m dat3uzzo launch instead.", file=sys.stderr)
+        from . import mac_capture
+        if mac_capture.supported():
+            if not mac_capture.binary():
+                print("capture:   building app window and system audio capture (under a minute)", flush=True)
+            print("capture:   app windows and system audio ready" if mac_capture.build() else
+                  "capture:   displays only. For app windows and system audio, install the Xcode "
+                  "command line tools (xcode-select --install) and run install again.")
     if os.name == "nt":
         add_autostart()
         print(f"autostart: {STARTUP_LINK}")

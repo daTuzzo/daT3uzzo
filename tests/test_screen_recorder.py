@@ -15,7 +15,15 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import urlsplit
 
-from dat3uzzo import config, origins, patcher, screen_preview, screen_recorder as recorder, server, ui
+from dat3uzzo import config, mac_capture, origins, patcher, screen_preview, screen_recorder as recorder, server, ui
+
+
+def setUpModule():
+    # These tests cover the FFmpeg paths. tests/test_mac_capture.py covers the native macOS helper.
+    for name in ("binary", "build_in_background"):
+        patcher_ = patch.object(mac_capture, name, return_value=None)
+        patcher_.start()
+        unittest.addModuleCleanup(patcher_.stop)
 
 
 class Socket:
