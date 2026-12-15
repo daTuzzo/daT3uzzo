@@ -1,6 +1,7 @@
 """The native macOS capture helper and how the recorder uses it. Fake helpers stand in for
 ScreenCaptureKit, so no test reads the screen or the speakers."""
 import base64
+import faulthandler
 import json
 import os
 import shutil
@@ -26,6 +27,12 @@ class Socket:
 
     async def send(self, data):
         self.sent.append(data)
+
+
+def setUpModule():
+    # A hang here would only show as a cancelled CI job. Print every thread's stack instead.
+    faulthandler.dump_traceback_later(300, exit=True)
+    unittest.addModuleCleanup(faulthandler.cancel_dump_traceback_later)
 
 
 def fake_helper(folder: Path, body: str) -> Path:
@@ -86,6 +93,17 @@ class Building(unittest.TestCase):
         self.assertEqual(list((self.folder / "bin").iterdir()), [])
         with patch.object(mac_capture, "compiler", return_value=None):
             self.assertIsNone(mac_capture.build(self.folder / "bin"))
+
+    def test_a_slow_compiler_is_stopped_with_its_workers(self):
+        # The fake compiler starts a worker that holds the error pipe, then hangs.
+        swiftc = self.compiler("import subprocess\n"
+                               "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                               "time.sleep(60)")
+        started = time.monotonic()
+        with patch.object(mac_capture, "compiler", return_value=swiftc):
+            self.assertIsNone(mac_capture.build(self.folder / "bin", timeout=1))
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertIn("longer than 1 s", mac_capture.last_error)
 
     def test_source_changes_need_a_new_build(self):
         path = mac_capture.binary_path(self.folder)
@@ -257,8 +275,10 @@ class Recorder(unittest.IsolatedAsyncioTestCase):
 class RealBuild(unittest.TestCase):
     def test_the_swift_source_compiles_and_runs(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        exe = mac_capture.build(folder)
-        self.assertIsNotNone(exe)
+        started = time.monotonic()
+        exe = mac_capture.build(folder, timeout=240)
+        self.assertIsNotNone(exe, mac_capture.last_error)
+        print(f"\n  swiftc built the capture program in {time.monotonic() - started:.0f} s", file=sys.stderr)
         proc = subprocess.run([str(exe), "nonsense"], capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("usage: capture", proc.stderr)

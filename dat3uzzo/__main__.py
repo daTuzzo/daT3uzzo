@@ -510,9 +510,13 @@ def cmd_install(args) -> int:
         if mac_capture.supported():
             if not mac_capture.binary():
                 print("capture:   building app window and system audio capture (under a minute)", flush=True)
-            print("capture:   app windows and system audio ready" if mac_capture.build() else
-                  "capture:   displays only. For app windows and system audio, install the Xcode "
-                  "command line tools (xcode-select --install) and run install again.")
+            if mac_capture.build():
+                print("capture:   app windows and system audio ready")
+            elif mac_capture.last_error:
+                print(f"capture:   displays only. The build failed: {mac_capture.last_error}")
+            else:
+                print("capture:   displays only. For app windows and system audio, install the Xcode "
+                      "command line tools (xcode-select --install) and run install again.")
     if os.name == "nt":
         add_autostart()
         print(f"autostart: {STARTUP_LINK}")

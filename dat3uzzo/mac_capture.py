@@ -15,6 +15,7 @@ import logging
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -29,6 +30,7 @@ MIN_MACOS = (13, 0)  # system audio capture in ScreenCaptureKit
 PREFIX = "capture-"
 _lock = threading.Lock()
 _started = False
+last_error = ""  # why the last build failed, for install and the tests
 
 
 def supported() -> bool:
@@ -70,6 +72,7 @@ def compiler() -> list[str] | None:
 
 def build(folder: Path | None = None, timeout: float = 300) -> Path | None:
     """Compile the helper once per source version. Returns None when it cannot be built."""
+    global last_error
     with _lock:
         if found := binary(folder):
             return found
@@ -79,18 +82,30 @@ def build(folder: Path | None = None, timeout: float = 300) -> Path | None:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
         try:
-            proc = subprocess.run(
+            # Its own process group: on a timeout the compiler's worker processes end too, and
+            # nothing keeps the error pipe open.
+            proc = subprocess.Popen(
                 [*cmd, "-O", "-swift-version", "5", "-o", str(tmp), str(SOURCE)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                text=True, errors="replace", timeout=timeout)
-        except (OSError, subprocess.SubprocessError) as e:
-            log.warning("mac capture: build failed: %s", e)
+                text=True, errors="replace", start_new_session=True)
+        except OSError as e:
+            last_error = f"could not start swiftc: {e}"
+            log.warning("mac capture: build failed: %s", last_error)
             return None
+        try:
+            _, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            err = f"swiftc took longer than {timeout:.0f} s"
         if proc.returncode or not tmp.is_file():
-            log.warning("mac capture: build failed: %s", (proc.stderr or "").strip()[-500:])
+            last_error = (err or "").strip()[-500:] or f"swiftc exited with {proc.returncode}"
+            log.warning("mac capture: build failed: %s", last_error)
             with contextlib.suppress(OSError):
                 tmp.unlink()
             return None
+        last_error = ""
         os.replace(tmp, path)
         for old in path.parent.glob(PREFIX + "*"):
             if old != path:
