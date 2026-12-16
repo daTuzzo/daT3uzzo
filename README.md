@@ -97,7 +97,7 @@ With transcription enabled, T3 sends the separate playback track to the transcri
 
 Click Stop to add the clip to the draft, or use the cross to discard it. Review before sending. Recording stops automatically just before five minutes. Switching drafts during capture discards the video. The helper removes its temporary files when the session ends. T3 can store or upload staged attachments to the selected environment.
 
-The recorder uses Windows Graphics Capture through [FFmpeg](https://ffmpeg.org/ffmpeg-filters.html#gfxcapture) and the existing audio library. It leaves SnapShot and its shortcut alone. T3 includes local frame inspection guidance with the attached clip. A provider needs file and image access to follow it.
+The recorder uses Windows Graphics Capture through [FFmpeg](https://ffmpeg.org/ffmpeg-filters.html#gfxcapture) and the existing audio library. It leaves SnapShot and its shortcut alone. T3 includes local frame inspection guidance with the attached clip. On every platform it asks the agent to burn each sampled frame's clip time into the image, with FFmpeg's `drawtext` or, where FFmpeg lacks it (for example Homebrew's build on macOS), another local tool such as Python Pillow. A provider needs file and image access to follow it.
 
 To test the recorder, choose a display with no private content or a test window where supported. Start with both audio inputs off. Stop and check the clip in the draft, then discard it. Test dictation and playback separately if you want to send audio to the configured transcription service.
 

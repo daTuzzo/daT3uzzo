@@ -168,3 +168,17 @@ test("system transcription uses the existing destination and leaves the mic sess
   assert.equal(session.target, undefined);
   assert.equal(ref.clientSettings.speechStreaming, true);
 });
+
+test("the guide asks for frames stamped with their clip time on every platform", () => {
+  for (const name of ["Screen-window-mic-0123456789abcdef.mp4", "Screen-display-0123456789abcdef.mp4",
+    "Screen-tab-mic-system-mix-0123456789abcdef.webm"]) {
+    const sent = screenContext(frame({ context: { version: 1, records: [{ ...file, name }] },
+      attachments: [{ ...msg.attachments[0], name }] }));
+    const { guide } = JSON.parse(sent).payload.context.records.at(-1).payload;
+    assert.match(guide, /Burn each image's clip time into the image itself/);
+    assert.match(guide, /text='%\{pts\\:hms\}'/);
+    assert.match(guide, /If drawtext is missing, stamp the time with another local tool/);
+    assert.match(guide, /Never inspect a frame without its time/);
+    assert.match(guide, /Cite the burned-in times/);
+  }
+});
