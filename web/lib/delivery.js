@@ -40,6 +40,9 @@ function voiceDelivery() {
   }
   function desktopSpans(row, text, exclude) {
     const groups = new Map(), spans = [];
+    // A caller can repeat the speaker verbatim. Ignore matches inside a recorder
+    // quote even if the user later deletes their own words from the draft.
+    const playback = [...text.matchAll(/^System audio \(quoted playback(?:, clip \d+)?\)(?:\n> [^\n]*)+/gm)];
     for (const data of row.takes) {
       if (!groups.has(data.words)) groups.set(data.words, []);
       groups.get(data.words).push(data);
@@ -54,6 +57,7 @@ function voiceDelivery() {
       }
       const positions = [];
       for (let i = text.indexOf(words); i >= 0; i = text.indexOf(words, i + 1)) {
+        if (playback.some(q => i < q.index + q[0].length && i + words.length > q.index)) continue;
         if (!exclude?.(i, i + words.length) && voiceBoundary(text, i, i + words.length)) positions.push(i);
         if (positions.length > takes.length) break;
       }

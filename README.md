@@ -17,6 +17,7 @@ Both screenshots come from the stand-in test page in `eval/`, with made-up text.
 | **Read aloud** (`t3-read-aloud`) | browser + helper | A speaker button on each finished reply. It reads the reply aloud, with a player (play, pause, seek, speed), word highlighting, follow-along scrolling and saved audio. |
 | **Sidebar peek** (`sidebar-peek`) | browser | While the main sidebar is closed, pointing at its button slides it in over the page. It slides away when the pointer leaves it, or after you open a thread from it. |
 | **Screen recorder** (`screen-recorder`) | desktop or browser, opt-in | Record a display or window and dictate a prompt. Stop adds the clip to the draft for review. |
+| **Long dictation** (`long-dictation`) | desktop or browser | Split long microphone recordings into five-minute transcription requests, with or without video. |
 | **Voice cues** (`voice-cues`) | browser + helper, opt-in | Click the waveform beside Copy on a dictated message to see its measurements. Learns your usual pace and pitch locally. Optional English word timing, recording archive and personal training. |
 | **Usage periods** (`usage-periods`) | client patch, optional | The Usage page with 180 days, 1 year and a custom range. Advanced: see [Client patches](#client-patches-advanced-optional). |
 
@@ -73,6 +74,14 @@ The browser add-on runs in the T3 web and desktop chat composer. It skips unrela
 
 To check it, dictate a sentence, paste a paragraph and dictate again. Send the message. Click the waveform on desktop or tap **Voice** on the paired phone to inspect both takes.
 
+### Long dictation
+
+Use the T3 microphone as usual. **Long dictation** applies to regular dictation and screen recordings. It keeps one microphone session, one cleanup step and one draft insertion. For cloud transcription and Apple Speech, completed five-minute batches go to the selected destination while you speak. Local batch transcription splits the audio when you stop. If a batch fails, T3's retry can reuse completed batches.
+
+On T3 v0.1.15, the microphone processor stops every five minutes. The add-on switches to the next processor on the same input. A busy client can miss a moment of audio during that switch. Local streaming on that version switches to batches after five minutes. Newer clients keep native streaming throughout.
+
+Cloud destinations may charge per request. Discarding a take cannot recall batches already sent. To use T3's original microphone behavior, switch off **Long dictation** in **Settings > General > daT3uzzo** and reload.
+
 ### Screen recorder
 
 On Windows, run `ffmpeg -h filter=gfxcapture`. Use a build with `hwnd`, `hmonitor` and the libx264 encoder on the helper's PATH. Restart the helper after updating it. Enable **Settings > General > daT3uzzo > Screen recorder** and reload T3. The controls work on the local desktop and localhost, in a chat that accepts file attachments.
@@ -93,9 +102,9 @@ The picker uses T3's theme, glass and scrollbar. Install the Windows dependencie
 
 **Transcribe system audio** starts off. Click it to enable both system audio and transcription. Turning off System audio pauses transcription. Turning it back on restores your last transcription choice while the composer stays mounted.
 
-With transcription enabled, T3 sends the separate playback track to the transcription destination configured in T3 Voice when you stop. Cloud destinations may charge for this additional request. The transcript appears as a separate `System-audio-….txt` attachment, labeled as quoted playback. The recording note references the transcript only while both files remain attached. If transcription fails or returns no speech, you can still send the video.
+When enabled, transcription sends each completed playback segment to your T3 Voice destination, including while recording. A cloud destination may charge for these requests. After Stop, the draft shows **System audio (quoted playback)** below your own words. Review or edit it before sending. Removing the video leaves the quoted text in the draft. If the editor cannot fit the text, the recorder attaches a transcript file instead. A failed transcription leaves the video available and shows a warning.
 
-Click Stop to add the clip to the draft, or use the cross to discard it. Review before sending. Recording stops automatically just before five minutes. Switching drafts during capture discards the video. The helper removes its temporary files when the session ends. T3 can store or upload staged attachments to the selected environment.
+Recording continues across five-minute boundaries. The helper keeps one capture open and splits the video into 4½-minute clips. The browser can split earlier to stay under the file size limit. Stop adds the clips in order. Recording ends when the draft reaches T3's attachment limit. Switching drafts or clicking the cross discards the video. The helper removes temporary files when the session ends. T3 can store or upload staged attachments to the selected environment.
 
 The recorder uses Windows Graphics Capture through [FFmpeg](https://ffmpeg.org/ffmpeg-filters.html#gfxcapture) and the existing audio library. It leaves SnapShot and its shortcut alone. T3 includes local frame inspection guidance with the attached clip. A provider needs file and image access to follow it.
 

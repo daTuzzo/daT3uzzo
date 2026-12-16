@@ -1,4 +1,4 @@
-"""Cross-platform screen capture for the local add-on. One authenticated socket owns one temporary clip."""
+"""Cross-platform screen capture. One authenticated socket owns one temporary recording."""
 from __future__ import annotations
 
 import asyncio
@@ -20,6 +20,9 @@ from websockets.exceptions import ConnectionClosed
 from . import config, ui
 
 LIMIT = 300
+# Leave room for transcription and attachment limits, even with both AAC tracks.
+PART_SECONDS = 270
+MAX_PARTS = 100
 MAX_VIDEO = 42 * 1024 * 1024
 MAX_CLIP = 48 * 1024 * 1024
 RATE = 16000
@@ -498,20 +501,29 @@ async def previews(ws, ids):
             await terminate(worker)
 
 
-def _encode_args(path: Path) -> list[str]:
+def _encode_args(path: Path, parts: int = 0) -> list[str]:
     # Static windows can block a graceful quit. A flushed transport stream needs no trailer.
-    return ["-fps_mode", "vfr", "-enc_time_base", "1:1000",
+    video = ["-fps_mode", "vfr", "-enc_time_base", "1:1000",
             "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-tune", "zerolatency",
-            "-crf", "22", "-maxrate", "950k", "-bufsize", "1900k", "-g", "24",
-            "-t", str(LIMIT + 2), "-fs", str(MAX_VIDEO), "-muxdelay", "0", "-flush_packets", "1",
-            "-f", "mpegts", str(path)]
+            "-crf", "22", "-maxrate", "950k", "-bufsize", "1900k", "-g", "24"]
+    if parts:
+        # Keep the source open. A static window may skip entire intervals, so
+        # retain empty indices to keep later motion aligned with the audio.
+        return video + ["-t", str(parts * PART_SECONDS + 2),
+                        "-force_key_frames", f"expr:gte(t,n_forced*{PART_SECONDS})",
+                        "-f", "segment", "-segment_time", str(PART_SECONDS),
+                        "-segment_time_delta", "0.001", "-write_empty_segments", "1",
+                        "-segment_format", "mpegts", "-segment_format_options", "flush_packets=1",
+                        "-muxdelay", "0", str(path)]
+    return video + ["-t", str(LIMIT + 2), "-fs", str(MAX_VIDEO), "-muxdelay", "0",
+                    "-flush_packets", "1", "-f", "mpegts", str(path)]
 
 
-def capture_args(source: str, path: Path) -> list[str]:
+def capture_args(source: str, path: Path, parts: int = 0) -> list[str]:
     if source.startswith(("hwnd=", "hmonitor=")):
         graph = (f"gfxcapture={source}:max_framerate=12:resize_mode=scale_aspect:display_border=1,"
                  f"hwdownload,format=bgra,{_SCALE_VF}")
-        return ["-filter_complex", graph, *_encode_args(path)]
+        return ["-filter_complex", graph, *_encode_args(path, parts)]
     if source.startswith("avfoundation="):
         index = source.removeprefix("avfoundation=")
         if not index.isdecimal():
@@ -520,7 +532,7 @@ def capture_args(source: str, path: Path) -> list[str]:
         # budget over that rate, pin QP at 51 and fade the picture to flat gray. fps=12 declares
         # the real rate to the encoder.
         return ["-f", "avfoundation", "-capture_cursor", "1", "-framerate", "12",
-                "-i", f"{index}:none", "-vf", f"fps=12,{_SCALE_VF}", *_encode_args(path)]
+                "-i", f"{index}:none", "-vf", f"fps=12,{_SCALE_VF}", *_encode_args(path, parts)]
     if source.startswith("x11display="):
         spec = source.removeprefix("x11display=")
         match = re.fullmatch(r"(\d+)x(\d+)\+(\d+)\+(\d+)", spec)
@@ -530,7 +542,7 @@ def capture_args(source: str, path: Path) -> list[str]:
         display = os.environ.get("DISPLAY", "").strip() or ":0"
         return ["-f", "x11grab", "-framerate", "12", "-draw_mouse", "1",
                 "-video_size", f"{w}x{h}", "-i", f"{display}+{x},{y}",
-                "-vf", _SCALE_VF, *_encode_args(path)]
+                "-vf", _SCALE_VF, *_encode_args(path, parts)]
     if source.startswith("x11window="):
         wid = source.removeprefix("x11window=")
         if not re.fullmatch(r"0x[0-9a-fA-F]+", wid):
@@ -538,23 +550,29 @@ def capture_args(source: str, path: Path) -> list[str]:
         display = os.environ.get("DISPLAY", "").strip() or ":0"
         return ["-f", "x11grab", "-framerate", "12", "-draw_mouse", "1",
                 "-window_id", wid, "-i", display,
-                "-vf", _SCALE_VF, *_encode_args(path)]
+                "-vf", _SCALE_VF, *_encode_args(path, parts)]
     raise CaptureError("Source unavailable. Restore it or choose another source.")
 
 
-def system_audio_args(plat: str, device: str, path: Path) -> list[str]:
+def system_audio_args(plat: str, device: str, path: Path, seconds: int = LIMIT) -> list[str]:
     if plat == "macos":
         return ["-f", "avfoundation", "-i", f":{device}", "-ac", "1", "-ar", str(RATE),
-                "-f", "s16le", "-t", str(LIMIT + 2), str(path)]
+                "-f", "s16le", "-t", str(seconds + 2), str(path)]
     if plat == "linux-x11":
         return ["-f", "pulse", "-i", device, "-ac", "1", "-ar", str(RATE),
-                "-f", "s16le", "-t", str(LIMIT + 2), str(path)]
+                "-f", "s16le", "-t", str(seconds + 2), str(path)]
     raise CaptureError("System audio is not supported on this platform.")
 
 
-def mux_args(folder: Path, tracks: list[tuple[str, int, int]], duration: float) -> list[str]:
-    args = ["-f", "mpegts", "-i", str(folder / "screen.ts")]
+def mux_args(folder: Path, tracks: list[tuple[str, int, int]], duration: float,
+             video: Path | None = None) -> list[str]:
+    source = video or folder / "screen.ts"
+    args = ["-f", "concat" if source.suffix == ".ffconcat" else "mpegts", "-i", str(source)]
     maps = ["-map", "0:v:0", "-c:v", "copy"]
+    if video is not None:
+        # A window can stop changing before the boundary. Hold the final frame
+        # for the rest of the part even when no audio track carries its duration.
+        maps += ["-bsf:v", f"setts=duration='if(eq(NEXT_PTS,NOPTS),max(1,{duration:.3f}/TB-PTS),DURATION)'"]
     for index, (name, rate, delay_ms) in enumerate(tracks):
         args += ["-f", "s16le", "-ar", str(rate), "-ac", "1", "-i", str(folder / (name + ".pcm"))]
         maps += ["-map", f"{index + 1}:a:0", f"-filter:a:{index}", f"adelay={delay_ms}:all=1,apad",
@@ -566,15 +584,16 @@ def mux_args(folder: Path, tracks: list[tuple[str, int, int]], duration: float) 
 
 
 @contextlib.contextmanager
-def _ffmpeg_system_track(folder: Path, plat: str, device: str, exe: str):
+def _ffmpeg_system_track(folder: Path, plat: str, device: str, exe: str, seconds: int = LIMIT):
     pcm_path = folder / "System.pcm"
     pcm_path.touch()
+    args = system_audio_args(plat, device, pcm_path, seconds)
     proc = subprocess.Popen(
-        [exe, "-nostdin", "-v", "error", *system_audio_args(plat, device, pcm_path)],
+        [exe, "-nostdin", "-y", "-v", "error", *args[:-1], "-flush_packets", "1", str(pcm_path)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
-        yield
+        yield proc
     finally:
         if proc.poll() is None:
             with contextlib.suppress(OSError):
@@ -594,7 +613,7 @@ def _ffmpeg_system_track(folder: Path, plat: str, device: str, exe: str):
 
 
 @contextlib.contextmanager
-def system_track(folder: Path, start: float):
+def system_track(folder: Path, start: float, seconds: int = LIMIT):
     """Capture system audio as 16 kHz mono s16le PCM into System.pcm."""
     plat = _platform()
     if plat == "macos":
@@ -604,8 +623,8 @@ def system_track(folder: Path, start: float):
         loopback = macos_loopback_device(exe)
         if not loopback:
             raise CaptureError("System audio on macOS requires a loopback audio device such as BlackHole.")
-        with _ffmpeg_system_track(folder, plat, str(loopback[0]), exe):
-            yield
+        with _ffmpeg_system_track(folder, plat, str(loopback[0]), exe, seconds) as proc:
+            yield proc
         return
     if plat == "linux-x11":
         exe = shutil.which("ffmpeg")
@@ -614,8 +633,8 @@ def system_track(folder: Path, start: float):
         monitor = linux_pulse_monitor()
         if not monitor:
             raise CaptureError("System audio unavailable. Check PulseAudio or PipeWire.")
-        with _ffmpeg_system_track(folder, plat, monitor, exe):
-            yield
+        with _ffmpeg_system_track(folder, plat, monitor, exe, seconds) as proc:
+            yield proc
         return
     if plat != "windows":
         raise CaptureError("System audio is not supported on this platform.")
@@ -642,12 +661,12 @@ def system_track(folder: Path, start: float):
         while True:
             samples = yield
             # WASAPI can stop delivering buffers while the speakers are silent.
-            offset = min(int((time.monotonic() - start) * RATE), RATE * (LIMIT + 1)) - len(samples)
+            offset = min(int((time.monotonic() - start) * RATE), RATE * (seconds + 1)) - len(samples)
             if offset > file.tell() // 2 + RATE // 8:
                 file.seek(offset * 2)
             file.write(samples)
 
-    with (folder / "System.pcm").open("wb") as file, Loopback() as device:
+    with (folder / "System.pcm").open("wb", buffering=0) as file, Loopback() as device:
         callback = receive(file)
         next(callback)
         device.start(callback)
@@ -698,7 +717,113 @@ async def terminate(process):
     await process.wait()
 
 
-async def record(ws, folder: Path, choice: str, mic: bool, system: bool, system_text: bool = False):
+async def _finish(exe: str, args: list[str]):
+    process = await run_ffmpeg(exe, args)
+    try:
+        if await asyncio.wait_for(process.wait(), 30):
+            raise CaptureError("Could not finish the clip. Try a shorter recording.")
+    finally:
+        await terminate(process)
+
+
+async def _part_video(exe: str, folder: Path, index: int) -> Path:
+    """Keep the previous image when gfxcapture has no changed frames at a boundary."""
+    video = folder / f"v-{index:03d}.ts"
+    if not index:
+        return video
+    moving = video.exists() and video.stat().st_size
+    if moving:
+        probe = shutil.which("ffprobe")
+        if not probe:
+            return video
+        process = await asyncio.create_subprocess_exec(
+            probe, "-v", "error", "-f", "mpegts", "-show_entries", "format=start_time",
+            "-of", "csv=p=0", str(video), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            out, _ = await asyncio.wait_for(process.communicate(), 5)
+        finally:
+            await terminate(process)
+        if process.returncode or not out.strip() or out.strip() == b"N/A":
+            return video
+        gap = float(out) - index * PART_SECONDS
+        if gap < .15:
+            return video
+
+    still = folder / "still.ts"
+    if not still.exists():
+        previous = folder / f"v-{index - 1:03d}.ts"
+        await _finish(exe, ["-sseof", "-1", "-f", "mpegts", "-i", str(previous),
+                            "-vf", "reverse", "-frames:v", "1", "-c:v", "libx264",
+                            "-pix_fmt", "yuv420p", "-muxdelay", "0", "-f", "mpegts", str(still)])
+    if not moving:
+        return still
+    timeline = folder / "timeline.ffconcat"
+    timeline.write_text(f"ffconcat version 1.0\nfile still.ts\nduration {gap:.6f}\nfile {video.name}\n",
+                        encoding="ascii")
+    return timeline
+
+
+def _part_audio(folder: Path, dest: Path, tracks: list[tuple[str, int, int]], index: int, duration: float):
+    # Read each time range exactly once. Mic samples start after device startup,
+    # while WASAPI writes silence into gaps using the recording clock.
+    result = []
+    for name, rate, delay_ms in tracks:
+        start = index * PART_SECONDS * rate - round(delay_ms * rate / 1000)
+        end = start + round(duration * rate)
+        with (folder / f"{name}.pcm").open("rb") as audio:
+            audio.seek(max(0, start) * 2)
+            samples = audio.read(max(0, end - max(0, start)) * 2)
+        (dest / f"{name}.pcm").write_bytes(samples[:len(samples) // 2 * 2] or b"\0\0")
+        result.append((name, rate, delay_ms if not index else 0))
+    return result
+
+
+async def _send_clip(ws, exe: str, folder: Path, tracks: list[tuple[str, int, int]],
+                     duration: float, system_text: bool, part: int = 0):
+    meta = {}
+    video = None
+    if part:
+        meta["part"] = part
+        video = await _part_video(exe, folder, part - 1)
+        if video.stat().st_size > MAX_VIDEO:
+            raise CaptureError("Recording limit reached. Try a shorter clip.")
+        stage = folder / "part"
+        stage.mkdir(exist_ok=True)
+        tracks = _part_audio(folder, stage, tracks, part - 1, duration)
+        folder = stage
+    await _finish(exe, mux_args(folder, tracks, duration, video))
+    clip = folder / "clip.mp4"
+    if not clip.exists() or not 0 < clip.stat().st_size <= MAX_CLIP:
+        raise CaptureError("Could not finish the clip. Try a shorter recording.")
+    if not ui.active(ui.RECORDER):
+        return
+    await ws.send(json.dumps({"type": "clip", "size": clip.stat().st_size, **meta}))
+    with clip.open("rb") as file:
+        while chunk := file.read(256 * 1024):
+            await ws.send(chunk)
+    if system_text:
+        # Send only the isolated loopback samples. The browser owns T3's transcription grant.
+        path = folder / "System.pcm"
+        size = min(path.stat().st_size, int(duration * RATE) * 2, LIMIT * RATE * 2)
+        await ws.send(json.dumps({"type": "system-pcm", "size": size, **meta}))
+        with path.open("rb") as file:
+            while size > 0 and (chunk := file.read(min(256 * 1024, size))):
+                await ws.send(chunk)
+                size -= len(chunk)
+    if part:
+        clip.unlink()
+        if part > 1 and video.name != "still.ts":
+            # A static capture may still have the last active file open on Windows.
+            for old in folder.parent.glob("v-*.ts"):
+                if old.name < f"v-{part - 1:03d}.ts":
+                    old.unlink()
+            (folder.parent / "still.ts").unlink(missing_ok=True)
+        await ws.send(json.dumps({"type": "part", "part": part, "duration": duration}))
+
+
+async def record(ws, folder: Path, choice: str, mic: bool, system: bool, system_text: bool = False,
+                 parts: int = 0):
     plat = _platform()
     if plat == "linux-wayland":
         raise CaptureError(_WAYLAND_ERROR)
@@ -711,79 +836,108 @@ async def record(ws, folder: Path, choice: str, mic: bool, system: bool, system_
         raise CaptureError(msg)
     choices = await asyncio.to_thread(sources, choice.startswith("window-"))
     source = target(choice, choices)
-    path = folder / "screen.ts"
-    process = await run_ffmpeg(exe, capture_args(source, path))
+    limit = parts * PART_SECONDS if parts else LIMIT
+    max_mic_bytes = (limit + 1 if parts else limit) * RATE * 2
+    output = folder / ("v-%03d.ts" if parts else "screen.ts")
+    first = folder / "v-000.ts" if parts else output
+    process = await run_ffmpeg(exe, capture_args(source, output, parts))
     tracks = []
-    try:
-        deadline = time.monotonic() + 8
-        while not path.exists() or not path.stat().st_size:
-            if process.returncode is not None or time.monotonic() > deadline:
-                raise CaptureError(_startup_error(plat, path.with_suffix(".err")))
-            await asyncio.sleep(.04)
-        start = time.monotonic()
-        with contextlib.ExitStack() as stack:
-            if system:
-                stack.enter_context(system_track(folder, start))
-            if mic:
-                audio = stack.enter_context((folder / "Microphone.pcm").open("wb"))
-            await ws.send(json.dumps({"type": "ready", "seconds": LIMIT}))
-            while True:
-                if process.returncode is not None:
-                    raise CaptureError("The capture source closed or recording stopped.")
-                if not ui.active(ui.RECORDER):
-                    return
-                if time.monotonic() - start > LIMIT + 1 or path.stat().st_size >= MAX_VIDEO:
-                    raise CaptureError("Recording limit reached. Try a shorter clip.")
-                try:
-                    data = await asyncio.wait_for(ws.recv(), 1)
-                except TimeoutError:
-                    continue
-                if data == "cancel":
-                    return
-                if data == "stop":
-                    break
-                if (not mic or not isinstance(data, bytes) or not 0 < len(data) <= RATE * 2
-                        or len(data) % 2 or audio.tell() + len(data) > RATE * 2 * LIMIT):
-                    raise CaptureError("Invalid microphone stream.")
-                if not tracks:
-                    delay = time.monotonic() - start - len(data) / (2 * RATE)
-                    tracks.append(("Microphone", RATE, max(0, round(delay * 1000))))
-                audio.write(data)
-            duration = time.monotonic() - start
-    finally:
-        await terminate(process)
+    sent = 0
+    pending = None
+    warning = False
 
-    if mic and not tracks:
-        raise CaptureError("No microphone samples arrived. Check T3 voice input.")
-    if system:
-        path = folder / "System.pcm"
-        if not path.stat().st_size:
-            path.write_bytes(b"\0\0")
-        tracks.append(("System", RATE, 0))
-    process = await run_ffmpeg(exe, mux_args(folder, tracks, duration))
+    def send(duration, part):
+        if mic and not tracks:
+            raise CaptureError("No microphone samples arrived. Check T3 voice input.")
+        current = tracks + ([("System", RATE, 0)] if system else [])
+        return _send_clip(ws, exe, folder, current, duration, system and system_text, part)
+
+    async def warn_audio():
+        message = "System audio stopped. Check your output device."
+        if not parts:
+            raise CaptureError(message)
+        await ws.send(json.dumps({"type": "warning", "message": message}))
+
     try:
-        code = await asyncio.wait_for(process.wait(), 30)
+        try:
+            deadline = time.monotonic() + 8
+            while not first.exists() or not first.stat().st_size:
+                if process.returncode is not None or time.monotonic() > deadline:
+                    raise CaptureError(_startup_error(plat, output.with_suffix(".err")))
+                await asyncio.sleep(.04)
+            start = time.monotonic()
+            with contextlib.ExitStack() as stack:
+                loopback = None
+                if system:
+                    stream = system_track(folder, start, limit) if parts else system_track(folder, start)
+                    loopback = stack.enter_context(stream)
+                if mic:
+                    audio = stack.enter_context((folder / "Microphone.pcm").open("wb", buffering=0))
+                ready = {"type": "ready", "seconds": limit}
+                if parts:
+                    ready.update(continuous=True, partSeconds=PART_SECONDS)
+                await ws.send(json.dumps(ready))
+                while True:
+                    duration = time.monotonic() - start
+                    if not ui.active(ui.RECORDER):
+                        return
+                    if loopback is not None and loopback.poll() is not None:
+                        warning = True
+                        loopback = None
+                    if pending and pending.done():
+                        await pending
+                        pending = None
+                    if warning and not pending:
+                        await warn_audio()
+                        warning = False
+                    if parts and duration >= limit:
+                        duration = limit
+                        break
+                    if process.returncode is not None:
+                        raise CaptureError("The capture source closed or recording stopped.")
+                    if not parts and (duration > LIMIT + 1 or first.stat().st_size >= MAX_VIDEO):
+                        raise CaptureError("Recording limit reached. Try a shorter clip.")
+                    if parts and not pending and duration >= (sent + 1) * PART_SECONDS + .5:
+                        # Keep accepting mic buffers while FFmpeg muxes the previous part.
+                        sent += 1
+                        pending = asyncio.create_task(send(PART_SECONDS, sent))
+                    try:
+                        data = await asyncio.wait_for(ws.recv(), min(1, limit - duration) if parts else 1)
+                    except TimeoutError:
+                        continue
+                    if data == "cancel":
+                        return
+                    if data == "stop":
+                        duration = min(limit, time.monotonic() - start)
+                        if loopback is not None and loopback.poll() is not None:
+                            warning = True
+                        break
+                    if (not mic or not isinstance(data, bytes) or not 0 < len(data) <= RATE * 2
+                            or len(data) % 2 or audio.tell() + len(data) > max_mic_bytes):
+                        raise CaptureError("Invalid microphone stream.")
+                    if not tracks:
+                        delay = time.monotonic() - start - len(data) / (2 * RATE)
+                        tracks.append(("Microphone", RATE, max(0, round(delay * 1000))))
+                    audio.write(data)
+        finally:
+            await terminate(process)
+        if pending:
+            await pending
+        if warning:
+            await warn_audio()
+        if not parts:
+            if system and not (folder / "System.pcm").stat().st_size:
+                (folder / "System.pcm").write_bytes(b"\0\0")
+            await send(duration, 0)
+        else:
+            while sent < parts and sent * PART_SECONDS < duration:
+                await send(min(PART_SECONDS, duration - sent * PART_SECONDS), sent + 1)
+                sent += 1
+        await ws.send('{"type":"done"}')
     finally:
-        await terminate(process)
-    clip = folder / "clip.mp4"
-    if code or not clip.exists() or not 0 < clip.stat().st_size <= MAX_CLIP:
-        raise CaptureError("Could not finish the clip. Try a shorter recording.")
-    if not ui.active(ui.RECORDER):
-        return
-    await ws.send(json.dumps({"type": "clip", "size": clip.stat().st_size}))
-    with clip.open("rb") as file:
-        while chunk := file.read(256 * 1024):
-            await ws.send(chunk)
-    if system and system_text:
-        # Send only the isolated loopback samples. The browser owns T3's transcription grant.
-        path = folder / "System.pcm"
-        size = min(path.stat().st_size, int(duration * RATE) * 2, LIMIT * RATE * 2)
-        await ws.send(json.dumps({"type": "system-pcm", "size": size}))
-        with path.open("rb") as file:
-            while size > 0 and (chunk := file.read(min(256 * 1024, size))):
-                await ws.send(chunk)
-                size -= len(chunk)
-    await ws.send('{"type":"done"}')
+        if pending:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
 
 
 async def handler(ws, token: str):
@@ -806,12 +960,17 @@ async def handler(ws, token: str):
             return
         if msg.get("action") != "record" or not isinstance(msg.get("source"), str):
             return
+        parts = 0
+        if msg.get("continuous") is True:
+            parts = msg.get("maxParts", MAX_PARTS)
+            if type(parts) is not int or not 1 <= parts <= MAX_PARTS:
+                raise CaptureError("Invalid recording part limit.")
         if _busy.locked():
             raise CaptureError("A recording is already running.")
         async with _busy:
             with tempfile.TemporaryDirectory(dir=config.data_dir(), prefix="clip-") as tmp:
                 await record(ws, Path(tmp), msg["source"], msg.get("mic") is True,
-                             msg.get("system") is True, msg.get("systemText") is True)
+                             msg.get("system") is True, msg.get("systemText") is True, parts)
     except ConnectionClosed:
         return
     except Exception as exc:

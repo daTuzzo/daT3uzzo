@@ -165,7 +165,7 @@ function browserRecordingPicker(bar, isBusy) {
             pickerIcon("microphone") + 'Microphone and dictation<span class="rp-switch"></span></button>' +
           '<button type="button" role="switch" data-audio="system" title="Asks the browser to share the audio of the tab or screen, where it offers that">' +
             pickerIcon("speaker") + 'Shared audio<small>Tab or system</small><span class="rp-switch"></span></button>' +
-          '<button type="button" role="switch" data-audio="systemText" title="Enable shared audio and send it to your T3 transcription destination for a separate text file">' +
+          '<button type="button" role="switch" data-audio="systemText" title="Send shared audio to T3 Voice during recording and add the quoted text to your draft">' +
             pickerIcon("text") + 'Transcribe shared audio<small>Via T3 Voice</small><span class="rp-switch"></span></button>' +
         '</div>' +
       '</div>';
@@ -233,7 +233,7 @@ function recordingPicker(bar, connect, isBusy, capture) {
             pickerIcon("microphone") + 'Microphone and dictation<span class="rp-switch"></span></button>' +
           '<button type="button" role="switch" data-audio="system" title="Records all apps on the default output as a separate track">' +
             pickerIcon("speaker") + 'System audio<small>All apps</small><span class="rp-switch"></span></button>' +
-          '<button type="button" role="switch" data-audio="systemText" title="Enable system audio and send playback to your T3 transcription destination for a separate text file">' +
+          '<button type="button" role="switch" data-audio="systemText" title="Send system audio to T3 Voice during recording and add the quoted text to your draft">' +
             pickerIcon("text") + 'Transcribe system audio<small>Via T3 Voice</small><span class="rp-switch"></span></button>' +
         '</div>' +
       '</div>' +
