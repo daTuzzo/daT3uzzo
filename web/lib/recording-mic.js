@@ -125,8 +125,17 @@ function prepareRecordingMic(session, take, captureSignal, cappedStream) {
       if (!whole) {
         const part = await fetch(uri, { signal, headers: { Range: "bytes=" + at + "-" + (end - 1) } });
         if (!part.ok) throw new Error("Incomplete microphone audio");
-        if (part.status === 206) batch = await part.blob();
-        else whole = await part.blob(); // Older browsers ignore ranges on local URLs.
+        if (part.status === 206) {
+          batch = await part.blob();
+          // Some Blob handlers drop the inclusive end byte. Recover locally
+          // from the original once, without resending completed batches.
+          if (batch.size !== end - at) {
+            const original = await fetch(uri, { signal });
+            if (!original.ok) throw new Error("Incomplete microphone audio");
+            whole = await original.blob();
+          }
+        } else whole = await part.blob(); // Older browsers ignore ranges on local URLs.
+        if (whole && whole.size !== size) throw new Error("Incomplete microphone audio");
       }
       if (whole) batch = whole.slice(at, end, type);
       if (batch.size !== end - at) throw new Error("Incomplete microphone audio");

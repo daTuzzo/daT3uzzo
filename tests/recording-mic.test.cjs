@@ -111,6 +111,43 @@ test("a browser without Blob range support still sends only the outstanding audi
   assert.deepEqual(calls.map(c => c.samples), [limit, 1]);
 });
 
+test("a short partial response recovers the exact tail from the original recording", async t => {
+  const { session, recording, calls, finish } = fixture(t);
+  const frame = new Float32Array(limit).fill(1);
+  const uri = recording(frame, Float32Array.of(2, 3));
+  const nativeFetch = fetch;
+  let ranges = 0;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url !== uri || !options?.headers?.Range) return nativeFetch(url, options);
+    ranges++;
+    // Some Blob implementations omit the inclusive end byte even on a 206.
+    return new Response(new Uint8Array(7), { status: 206 });
+  });
+  splitRecordingMic(session, frame);
+  assert.equal(await finish(uri), "1 2");
+  assert.equal(ranges, 1);
+  assert.deepEqual(calls.map(c => [c.samples, c.first, c.last]), [[limit, 1, 1], [2, 2, 3]]);
+});
+
+test("a truncated original cannot replace a broken partial response", async t => {
+  const { session, recording, calls, finish } = fixture(t);
+  const frame = new Float32Array(limit);
+  const uri = recording(frame, Float32Array.of(8));
+  const nativeFetch = fetch;
+  let first = true;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url !== uri) return nativeFetch(url, options);
+    if (first) {
+      first = false;
+      return nativeFetch(url, options);
+    }
+    return new Response(new Uint8Array(3), { status: options.headers ? 206 : 200 });
+  });
+  splitRecordingMic(session, frame);
+  await assert.rejects(finish(uri), /Incomplete microphone audio/);
+  assert.equal(calls.length, 1);
+});
+
 test("short dictation keeps its original URI and result", async t => {
   const { session, recording, calls, finish } = fixture(t);
   const frame = Float32Array.of(1, 2);
