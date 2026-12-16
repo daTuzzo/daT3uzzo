@@ -99,16 +99,40 @@
       const { button, panel } = open;
       open = null;
       panel.remove();
-      button.setAttribute("aria-expanded", "false");
-      if (restore && button.isConnected) button.focus({ preventScroll: true });
+      button?.setAttribute("aria-expanded", "false");
+      if (restore && button?.isConnected) button.focus({ preventScroll: true });
     }
 
-    // load resolves to the helper's detailed lookup shape. valid says the button still shows that source.
-    async function toggle(button, load, valid) {
-      if (open?.button === button) return close();
+    function sourceKey(button) {
+      if (button.hasAttribute("data-voice-answer")) return "answer:" + button.closest(item)?.dataset.workEntryId;
+      return "message:" + button.closest(user)?.dataset.messageId;
+    }
+
+    function position() {
+      if (!open) return;
+      const { panel, key } = open;
+      const matches = b => b?.isConnected && sourceKey(b) === key && b.offsetWidth;
+      if (!matches(open.button)) {
+        open.button?.setAttribute("aria-expanded", "false");
+        open.button = Array.from(document.querySelectorAll("[data-voice-button]")).find(matches);
+        if (!open.button) return;
+        open.button.setAttribute("aria-expanded", "true");
+      }
+      const box = open.button.getBoundingClientRect();
+      const above = box.top > innerHeight - box.bottom;
+      const room = above ? box.top : innerHeight - box.bottom;
+      panel.style.maxHeight = Math.max(100, Math.min(540, room - 14)) + "px";
+      panel.style.left = Math.max(6, Math.min(innerWidth - panel.offsetWidth - 6, box.right - panel.offsetWidth)) + "px";
+      panel.style.bottom = above ? Math.max(6, innerHeight - box.top + 8) + "px" : "";
+      panel.style.top = above ? "" : Math.max(6, box.bottom + 8) + "px";
+    }
+
+    async function toggle(button, load) {
+      const key = sourceKey(button);
+      if (open?.key === key) return close();
       close();
       const panel = document.createElement("div");
-      open = { button, panel, valid };
+      open = { button, panel, key };
       button.setAttribute("aria-expanded", "true");
       panel.setAttribute("role", "dialog");
       panel.setAttribute("aria-label", "Voice details");
@@ -137,17 +161,10 @@
       details.textContent = "Loading…";
       panel.append(header, details);
       document.body.append(panel);
-      const box = button.getBoundingClientRect();
-      const above = box.top > innerHeight - box.bottom;
-      const room = above ? box.top : innerHeight - box.bottom;
-      panel.style.maxHeight = Math.max(100, Math.min(540, room - 14)) + "px";
-      panel.style.left = Math.max(6, Math.min(innerWidth - panel.offsetWidth - 6, box.right - panel.offsetWidth)) + "px";
-      if (above) panel.style.bottom = innerHeight - box.top + 8 + "px";
-      else panel.style.top = box.bottom + 8 + "px";
+      position();
       dismiss.focus({ preventScroll: true });
       const result = await load().catch(() => null);
       if (open?.panel !== panel) return;
-      if (!valid()) return close();
       if (!result?.note) {
         details.textContent = "Voice details unavailable. Close and try again.";
         return;
@@ -186,8 +203,7 @@
         button.addEventListener("click", event => {
           event.stopPropagation();
           const message = row.dataset.messageId;
-          return toggle(button, () => helper.control({ action: "context.lookup", message }),
-            () => button.isConnected && row.dataset.messageId === message);
+          return toggle(button, () => helper.control({ action: "context.lookup", message }));
         });
         bar.append(button);
       }
@@ -236,7 +252,7 @@
       button.addEventListener("click", event => {
         event.stopPropagation();
         event.preventDefault();
-        return toggle(button, async () => answerResult(answerPayloads(entry)), () => button.isConnected);
+        return toggle(button, async () => answerResult(answerPayloads(entry)));
       });
       header.insertBefore(button, header.querySelector(':scope > [data-slot="tooltip-trigger"]'));
     }
@@ -262,15 +278,19 @@
       rows.forEach(sync);
       for (const entry of entries)
         if (entry.querySelector?.("[data-voice-answer]") || entry.textContent?.includes(label)) syncAnswer(entry);
-      if (open && !open.valid()) close();
+      if (open && (rows.size || entries.size || open.button?.isConnected === false)) position();
     }).observe(document.documentElement, { childList: true, subtree: true,
-      attributeFilter: ["data-message-id", "data-markdown-copy"] });
+      attributeFilter: ["data-message-id", "data-work-entry-id", "data-markdown-copy"] });
     document.querySelectorAll(user).forEach(sync);
     document.querySelectorAll(item).forEach(entry => {
       if (entry.textContent?.includes(label)) syncAnswer(entry);
     });
-    for (const name of ["scroll", "pointerdown", "focusin"]) document.addEventListener(name, event => {
-      if (open && !open.panel.contains(event.target) && !open.button.contains(event.target)) close();
+    document.addEventListener("scroll", () => { if (open?.button) position(); }, true);
+    window.addEventListener("resize", position);
+    document.addEventListener("pointerdown", event => {
+      if (!open || open.panel.contains(event.target)) return;
+      const button = event.target.closest?.("[data-voice-button]");
+      if (!button || sourceKey(button) !== open.key) close();
     }, true);
     document.addEventListener("keydown", event => {
       if (!open || event.key !== "Escape") return;
@@ -278,7 +298,6 @@
       event.preventDefault();
       close(true);
     }, true);
-    for (const name of ["blur", "resize"]) window.addEventListener(name, () => close());
   }
 
   function history() {

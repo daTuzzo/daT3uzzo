@@ -113,7 +113,8 @@ function page(ownerKey = "draft", activeOwner = ownerKey, storageUnavailable = f
   const session = { ownerKey: activeOwner, controller, state: controller.currentState };
   const ref = { current: { session, input: { ownerKey, persistentDraft } } };
   const form = { __reactFiber$test: { return: { memoizedState: { memoizedState: ref } } } };
-  const document = { querySelectorAll: s => s.includes("data-message-role") ? client.rows : [form] };
+  const document = { querySelectorAll: s => s === "[data-voice-button]" ?
+    client.rows.flatMap(r => r.bars.flatMap(b => b.children)) : s.includes("data-message-role") ? client.rows : [form] };
   const window = { AudioWorkletNode: class { port = new EventTarget(); } };
   if (client) {
     Object.assign(window, client.window);
@@ -183,13 +184,18 @@ assert.equal(unavailable.saved.size, 0);
 
 async function hiddenDelivery() {
   const { webcrypto, createHash } = require("node:crypto");
-  const events = {}, sent = Promise.withResolvers(), rendered = [];
+  const events = {}, windowEvents = {}, sent = Promise.withResolvers(), rendered = [], rows = [];
   let observe, focused, lookup, pending;
   const lookups = [];
   function element() {
     return {
       style: {}, attrs: {}, children: [], isConnected: true, offsetWidth: 310,
       setAttribute(k, v) { this.attrs[k] = v; },
+      hasAttribute(k) { return k in this.attrs; },
+      closest(s) {
+        if (s === "[data-voice-button]" && this.hasAttribute("data-voice-button")) return this;
+        return this.parentElement?.closest(s);
+      },
       addEventListener(name, fn) { this[name] = fn; },
       append(...nodes) { for (const n of nodes) { n.parentElement = this; this.children.push(n); } },
       contains(t) { return this === t || this.children.some(c => c.contains(t)); },
@@ -204,8 +210,10 @@ async function hiddenDelivery() {
       querySelectorAll: s => s.includes("tabular-nums") ? row.bars : [] };
     row.bars = [element(), element()];
     for (const bar of row.bars) {
+      bar.parentElement = row;
       bar.querySelector = s => s.includes("data-voice-button") ? bar.children[0] : { className: "native" };
     }
+    rows.push(row);
     return row;
   }
   const row = message("test-message", true), typed = message("typed", false);
@@ -258,9 +266,9 @@ async function hiddenDelivery() {
       setTimeout() {}, clearTimeout() {},
       MutationObserver: class { constructor(cb) { observe = cb; } observe() {} },
       innerWidth: 700, innerHeight: 500 },
-    window: { addEventListener() {}, WebSocket: Socket, crypto: webcrypto, desktopBridge: {},
+    window: { addEventListener(key, fn) { windowEvents[key] = fn; }, WebSocket: Socket, crypto: webcrypto, desktopBridge: {},
       __DAT3UZZO__: { port: 47613, token: "private-test" } },
-    rows: [row, typed],
+    rows,
     document: { addEventListener: (key, fn) => { events[key] = fn; }, body, createElement: element },
   });
   draft.capture();
@@ -302,7 +310,21 @@ async function hiddenDelivery() {
   assert.equal(rendered.length, 1);
   assert.match(rendered[0].children[1].textContent, /150 wpm combined[\s\S]*Take 1[\s\S]*Desktop[\s\S]*Take 2[\s\S]*iPhone/);
   events.scroll({ target: rendered[0] });
-  assert.equal(rendered.length, 1);
+  const panel = rendered[0];
+  assert.equal(panel.style.top, "132px");
+  button.getBoundingClientRect = () => ({ top: 350, bottom: 374, right: 400 });
+  events.scroll({ target: body });
+  assert.equal(rendered[0], panel, "timeline scroll keeps the panel open");
+  assert.equal(panel.style.bottom, "158px");
+  assert.equal(panel.style.top, "");
+  events.focusin?.({ target: body });
+  windowEvents.blur?.();
+  button.getBoundingClientRect = () => ({ top: 80, bottom: 104, right: 400 });
+  windowEvents.resize();
+  assert.equal(rendered[0], panel);
+  assert.equal(panel.style.top, "112px");
+  assert.equal(panel.style.bottom, "");
+  events.pointerdown({ target: panel.children[1] });
   events.keydown({ key: "ArrowDown" });
   assert.equal(rendered.length, 1);
   events.keydown({ key: "Escape", stopPropagation() {}, preventDefault() {} });
@@ -323,6 +345,7 @@ async function hiddenDelivery() {
   pending = null;
   const other = message("another-message", true);
   observe([{ target: body, addedNodes: [{ querySelectorAll: () => [other] }] }]);
+  assert.equal(rendered.length, 1, "new messages leave the pending panel open");
   lookup = { note: clean.note.slice(0, -1) + " · possible emphasis at 3.1s (+7 dB)]" };
   await click(other.bars[0].children[0]);
   assert.deepEqual(lookups.at(-1), { action: "context.lookup", message: "another-message" });
@@ -340,15 +363,35 @@ async function hiddenDelivery() {
   lookup = {};
   await click(button);
   assert.match(rendered[0].children[1].textContent, /unavailable/);
-  events.scroll({ target: body });
-  assert.equal(rendered.length, 0);
-  const stale = click(button);
+  events.pointerdown({ target: second });
+  assert.equal(rendered.length, 1);
+  await click(second);
+  assert.equal(rendered.length, 0, "the other layout toggles the same message");
+  lookup = { note: clean.note };
+  const loading = click(button);
+  const original = rendered[0];
   row.dataset.messageId = "recycled";
-  await stale;
-  assert.equal(rendered.length, 0);
+  observe([{ target: row, addedNodes: [] }]);
+  await loading;
+  assert.equal(lookups.at(-1).message, "test-message");
+  assert.equal(rendered[0], original);
+  assert.match(original.children[1].textContent, /150 wpm/);
+  assert.equal(button.attrs["aria-expanded"], "false");
   row.voice = false;
   observe([{ target: row, addedNodes: [] }]);
   assert.deepEqual(row.bars.map(b => b.children.length), [0, 0]);
+  events.scroll({ target: body });
+  assert.equal(original.style.top, "112px", "no waveform leaves the panel in place");
+  const replacement = message("test-message", true);
+  observe([{ target: replacement, addedNodes: [] }]);
+  const next = replacement.bars[0].children[0];
+  assert.equal(rendered[0], original);
+  assert.equal(original.style.top, "132px");
+  assert.equal(next.attrs["aria-expanded"], "true");
+  events.pointerdown({ target: next });
+  assert.equal(rendered[0], original);
+  await click(next);
+  assert.equal(rendered.length, 0, "replacement waveform closes the original panel");
 
   verify = true;
   const record = draft.capture(undefined, {}, null, true);
