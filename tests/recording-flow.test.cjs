@@ -5,11 +5,12 @@ const vm = require("node:vm");
 const fs = require("node:fs");
 const { webcrypto } = require("node:crypto");
 const { setImmediate: next } = require("node:timers/promises");
-const script = fs.readFileSync(require.resolve("../web/screen-recorder.js"), "utf8");
+const script = ["../web/lib/recording-turns.js", "../web/screen-recorder.js"]
+  .map(file => fs.readFileSync(require.resolve(file), "utf8")).join("\n");
 
 function page({ browser = false, system = true, systemText = true, mic = false, apple = false,
     reject = false, firstGrant = false, busy = false, silent = false, share = true, deferred = false,
-    prompt = "Check this." } = {}) {
+    dialogue = false, prompt = "Check this." } = {}) {
   let socket, clock = 1, handler, stopped = 0, port, pickerCount = 0;
   const requests = [], files = [], warnings = [], commits = [], transcribed = [], timers = new Set();
   const options = { source: "main", mic, system, systemText };
@@ -37,13 +38,29 @@ function page({ browser = false, system = true, systemText = true, mic = false, 
       getTranscriber: () => ({ prepare: async () => ({ transcribe: async uri => {
         if (reject) throw new Error("offline");
         const values = new Float32Array(await (await fetch(uri)).arrayBuffer());
-        transcribed.push(values[0] * 32768);
+        transcribed.push(values[0] * 32);
         return "Speaker " + transcribed.length + "\nSecond line";
       } }) }), releaseRecording() {}
     } };
     dispose() { this.disposed = true; }
   }
   const session = new Session({ prepared: apple ? null : {}, grantId: "granted" });
+  const micRequests = [];
+  let closedFeed = false;
+  if (dialogue) {
+    session.controller.transcriptionAbortController = new AbortController();
+    session.controller.dependencies = {
+      recorder: { prepareToRecordAsync() {} },
+      getTranscriber: () => ({ prepare: async () => {
+        await Promise.resolve();
+        return { streaming: closedFeed ? null : {}, transcribe: async uri => {
+          micRequests.push((await (await fetch(uri)).arrayBuffer()).byteLength);
+          return micRequests.length === 1 ? "Look here." : "Wait.";
+        } };
+      } }),
+      releaseRecording() { closedFeed = true; }
+    };
+  }
   const input = {
     ownerKey: "env:1", persistentDraft: {}, readDraft: () => ({ text: prompt }),
     commitDraft(text, selection) {
@@ -58,17 +75,29 @@ function page({ browser = false, system = true, systemText = true, mic = false, 
     isConnected: true, __reactFiber$test: { memoizedState: { memoizedState: { current: ref } } },
     querySelector(selector) {
       if (selector.startsWith("input")) return attachment;
-      if (selector.includes("Start voice")) return { click() {
+      if (selector.includes("Start voice")) return { async click() {
         ref.session = session;
         session.ownerKey = input.ownerKey;
         session.state.phase = "preparing";
-        new context.AudioWorkletNode({}, "t3-pcm-capture");
+        if (dialogue) session.controller.transcription =
+          await session.controller.dependencies.getTranscriber().prepare({});
+        const node = new context.AudioWorkletNode({}, "t3-pcm-capture");
+        port = data => node.port.dispatchEvent(new MessageEvent("message", { data }));
         session.state.phase = "recording";
+        if (dialogue) {
+          // Two mic turns, the second starting before the playback reply ends.
+          clock += 2200;
+          const audio = new Float32Array(2 * 16000);
+          audio.fill(.1, 0, 6400);
+          audio.fill(.2, 24000);
+          port(audio);
+          return;
+        }
         port?.(Float32Array.of(0.5));
       } };
       if (selector.includes("Stop voice")) return { click() {
         stopped++;
-        session.state.phase = busy ? "transcribing" : "idle";
+        session.state.phase = busy || dialogue ? "transcribing" : "idle";
         port?.("stopped");
       } };
       return actions;
@@ -108,11 +137,10 @@ function page({ browser = false, system = true, systemText = true, mic = false, 
       async close() {}
     },
     OfflineAudioContext: class {
-      async decodeAudioData() { return { numberOfChannels: 1, length: 1, getChannelData: () => [0.25] }; }
+      async decodeAudioData() { return { numberOfChannels: 1, length: 3200,
+        getChannelData: () => new Float32Array(3200).fill(0.25) }; }
     },
-    MediaStream: class {}, MediaRecorder: Recorder, AudioWorkletNode: class {
-      port = { addEventListener(type, receive) { port = data => receive({ data }); }, removeEventListener() {} };
-    },
+    MediaStream: class {}, MediaRecorder: Recorder, AudioWorkletNode: class { port = new EventTarget(); },
     __DAT3UZZO__: { port: 1234, token: "test", screenCapture: !browser },
     pickerCSS: "", recordingPicker: picker, browserRecordingPicker: picker,
     addEventListener() {}, requestAnimationFrame: fn => queueMicrotask(fn), MutationObserver: class { observe() {} },
@@ -126,13 +154,18 @@ function page({ browser = false, system = true, systemText = true, mic = false, 
     }, clearTimeout
   };
   context.window = context;
+  if (dialogue) {
+    const micScript = ["../web/lib/recording-mic.js", "../web/long-dictation.js"]
+      .map(file => fs.readFileSync(require.resolve(file), "utf8")).join("\n");
+    vm.runInNewContext("(function(){\n" + micScript + "\n})();", context);
+  }
   vm.runInNewContext(script, context);
   buttons[0].click();
   function receive(item) {
     socket.onmessage({ data: item instanceof ArrayBuffer ? item : JSON.stringify(item) });
   }
   return {
-    session, ref, files, commits, warnings, transcribed, requests, recorders,
+    session, ref, files, commits, warnings, transcribed, requests, recorders, micRequests,
     get prompt() { return prompt; }, get pickerCount() { return pickerCount; }, get stopped() { return stopped; },
     ready(continuous = true) {
       socket.onopen();
@@ -143,8 +176,10 @@ function page({ browser = false, system = true, systemText = true, mic = false, 
       receive({ type: "clip", part, size: 2 });
       receive(new ArrayBuffer(2));
       if (system && systemText) {
-        receive({ type: "system-pcm", part, size: 2 });
-        receive(Int16Array.of(silent ? 0 : part).buffer);
+        const pcm = dialogue ? new Int16Array(2 * 16000).fill(1000, 16000) :
+          new Int16Array(3200).fill(silent ? 0 : part * 1024);
+        receive({ type: "system-pcm", part, size: pcm.byteLength });
+        receive(pcm.buffer);
       }
       if (!legacy) receive({ type: "part", part, duration: 270 });
     },
@@ -158,6 +193,35 @@ async function settle(check) {
   for (let i = 0; i < 100 && !check(); i++) await next();
   assert.ok(check(), "recording did not settle");
 }
+
+test("the recorder and native mic produce one timestamped exchange, with no second mic transcription", async t => {
+  const p = page({ mic: true, dialogue: true });
+  t.after(() => p.clean());
+  p.ready();
+  await settle(() => p.micRequests.length === 1);
+  p.stop();
+  const controller = p.session.controller;
+  const words = await controller.transcription.transcribe("blob:take", {
+    signal: controller.transcriptionAbortController.signal
+  });
+  assert.equal(words, "Look here. Wait.");
+  p.edit("Check this. " + words);
+  p.session.state.phase = "idle";
+  p.part(1);
+  p.done();
+  await settle(() => p.files.length);
+  assert.equal(p.micRequests.length, 2);
+  assert.equal(p.transcribed.length, 1);
+  assert.equal(p.commits.length, 1);
+  assert.deepEqual(p.prompt.trim().split("\n"), [
+    "Check this. Look here. Wait.", "",
+    "Recording timeline (approximate MM:SS.s from start)",
+    "> [00:00.2-00:00.6] Microphone | Look here.",
+    "> [00:01.0-00:02.0] System audio | Speaker 1",
+    "> Second line",
+    "> [00:01.7-00:02.2] Microphone | Wait."
+  ]);
+});
 
 test("capture crosses five and ten minutes, processes isolated playback before Stop and waits for dictation", async t => {
   const p = page({ mic: true, firstGrant: true, busy: true });
@@ -182,8 +246,8 @@ test("capture crosses five and ten minutes, processes isolated playback before S
   await new Promise(resolve => setTimeout(resolve, 150));
   assert.deepEqual(p.transcribed, [1, 2, 3]);
   assert.deepEqual(p.files.map(f => f.type), ["video/mp4", "video/mp4", "video/mp4"]);
-  assert.match(p.prompt, /^Check this\. Native mic and latest edit\.\n\nSystem audio \(quoted playback/);
-  assert.match(p.prompt, /> Speaker 1\n> Second line[\s\S]+> Speaker 2[\s\S]+> Speaker 3/);
+  assert.match(p.prompt, /^Check this\. Native mic and latest edit\.\n\nRecording timeline/);
+  assert.match(p.prompt, /00:00\.0-.*System audio \| Speaker 1\n> Second line[\s\S]+04:30\.0-.*Speaker 2[\s\S]+09:00\.0-.*Speaker 3/);
   assert.equal(p.commits.length, 1);
   assert.equal(p.commits[0].selection.end, p.prompt.length);
 });
@@ -193,7 +257,7 @@ test("Apple Speech needs a valid grant but no environment connection", async t =
   t.after(() => p.clean());
   p.ready(); p.stop(); p.part(1); p.done();
   await settle(() => p.files.length);
-  assert.match(p.prompt, /System audio \(quoted playback[\s\S]+> Speaker 1/);
+  assert.match(p.prompt, /Recording timeline[\s\S]+System audio \| Speaker 1/);
   assert.deepEqual(p.warnings, []);
 });
 
@@ -218,7 +282,7 @@ test("legacy helper still accepts a single clip", async t => {
   t.after(() => p.clean());
   p.ready(false); p.stop(); p.part(1, true); p.done();
   await settle(() => p.files.length);
-  assert.match(p.prompt, /> Speaker 1/);
+  assert.match(p.prompt, /System audio \| Speaker 1/);
 });
 
 test("a deferred editor commit is visible before attachment and does not create a duplicate file", async t => {
@@ -226,7 +290,7 @@ test("a deferred editor commit is visible before attachment and does not create 
   t.after(() => p.clean());
   p.ready(); p.stop(); p.part(1); p.done();
   await settle(() => p.files.length);
-  assert.match(p.prompt, /> Speaker 1/);
+  assert.match(p.prompt, /System audio \| Speaker 1/);
   assert.equal(p.files.length, 1);
 });
 
@@ -276,5 +340,5 @@ test("browser rotates without a second picker and puts playback into the prompt"
   p.stop();
   await settle(() => p.files.length === 2);
   assert.equal(p.pickerCount, 1);
-  assert.match(p.prompt, /> Speaker 1[\s\S]+> Speaker 2/);
+  assert.match(p.prompt, /System audio \| Speaker 1[\s\S]+System audio \| Speaker 2/);
 });

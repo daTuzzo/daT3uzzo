@@ -89,6 +89,21 @@ test("display clips carry one local analysis guide even without a file chip or a
   assert.match(guide, /Inspect each clip in order/);
 });
 
+test("the conversation is ordered by audio time, keeps overlaps and names each clip", () => {
+  const { recordingTimeline } = screenContext;
+  const timeline = recordingTimeline([
+    { source: "System audio", start: 271, end: 272, text: "After rotation" },
+    { source: "Microphone", start: 2, end: 3.2, text: "Wait" },
+    { source: "System audio", start: 1.25, end: 2.45, text: "Here\nand here" },
+    { source: "Microphone", start: 0, end: 1, text: "Ready?" }
+  ], [{ start: 0 }, { start: 270 }]);
+  assert.match(timeline, /00:00\.0-00:01\.0.*Microphone.*Ready\?/);
+  assert.match(timeline, /00:01\.3-00:02\.5.*System audio.*Here\n> and here/);
+  assert.match(timeline, /00:02\.0-00:03\.2.*Microphone.*Wait/);
+  assert.match(timeline, /04:31\.0-04:32\.0.*clip 2.*00:01\.0.*System audio.*After rotation/);
+  assert.match(timeline, /Ready\?[\s\S]+Here[\s\S]+Wait[\s\S]+After rotation/);
+});
+
 test("video without dictation has no microphone track in its guide", () => {
   const name = "Screen-display-0123456789abcdef.mp4";
   const sent = screenContext(frame({ context: { version: 1, records: [{ ...file, name }] },
@@ -164,7 +179,8 @@ test("the same words in playback never get microphone measurements", () => {
       window: { WebSocket: Socket }, URL, crypto: webcrypto, setTimeout() {}
     });
     remember("env:t", spoken, "Measured microphone", { wordCount: 3, paceWpm: 120 });
-    const body = (keepMic ? spoken + "\n\n" : "") + "System audio (quoted playback, clip 1)\n> " +
+    const body = (keepMic ? spoken + "\n\n" : "") + "Recording timeline (approximate MM:SS.s from start)\n" +
+      "> [00:01.0-00:03.0] Microphone | " + spoken + "\n> [00:02.0-00:04.0] System audio | " +
       spoken + "\n> More words.\n\n" + text.slice(spoken.length);
     const out = JSON.parse(new Socket().send(frame({ text: body }))).payload;
     const cues = out.context.records.find(r => r.kind === "voice-cues")?.payload;
@@ -194,17 +210,18 @@ test("delayed browser timers cannot send more than five minutes of system audio"
   }
   const session = new Session({ prepared: {}, grantId: "current" });
   const limit = 300 * 16000;
-  const samples = new Int16Array(limit + 16000).fill(100);
+  const samples = new Int16Array(limit + 16000).fill(1000);
   const text = await systemTranscript({ session, input: { ownerKey: "env:1" } },
     [samples.buffer], new AbortController().signal, () => true);
-  assert.deepEqual(sizes, [limit * 4, 16000 * 4]);
-  assert.equal(text, "Part 1 Part 2");
+  assert.ok(sizes.length > 1 && sizes.every(n => n <= limit * 4));
+  assert.equal(sizes.reduce((a, b) => a + b), samples.byteLength * 2);
+  assert.equal(text, sizes.map((_, i) => "Part " + (i + 1)).join(" "));
 });
 
 test("system transcription uses the existing destination and leaves the mic session alone", async () => {
   const { systemTranscript } = screenContext;
   const key = { prepared: {}, grantId: "current" }, signal = new AbortController().signal;
-  const pcm = [Int16Array.of(-32768, 0).buffer, Int16Array.of(8192).buffer];
+  const pcm = [Int16Array.of(-32768, 0).buffer, new Int16Array(3200).fill(8192).buffer];
   const events = [];
   let fail = false, uri;
   class Session {
@@ -220,7 +237,9 @@ test("system transcription uses the existing destination and leaves the mic sess
         return { transcribe: async url => {
           events.push("transcribe");
           uri = url;
-          assert.deepEqual([...new Float32Array(await (await fetch(url)).arrayBuffer())], [-1, 0, 0.25]);
+          const audio = new Float32Array(await (await fetch(url)).arrayBuffer());
+          assert.deepEqual([...audio.slice(0, 3)], [-1, 0, 0.25]);
+          assert.equal(audio.length, 3202);
           if (fail) throw new Error("unavailable");
           return " Playback ";
         } };

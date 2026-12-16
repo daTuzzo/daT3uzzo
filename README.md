@@ -102,7 +102,11 @@ The picker uses T3's theme, glass and scrollbar. Install the Windows dependencie
 
 **Transcribe system audio** starts off. Click it to enable both system audio and transcription. Turning off System audio pauses transcription. Turning it back on restores your last transcription choice while the composer stays mounted.
 
-When enabled, transcription sends each completed playback segment to your T3 Voice destination, including while recording. A cloud destination may charge for these requests. After Stop, the draft shows **System audio (quoted playback)** below your own words. Review or edit it before sending. Removing the video leaves the quoted text in the draft. If the editor cannot fit the text, the recorder attaches a transcript file instead. A failed transcription leaves the video available and shows a warning.
+When enabled, transcription sends playback to your T3 Voice destination. Recording splits each channel at pauses and transcribes the resulting audio segments. Requests can start during capture. A cloud destination may charge per request. Your usual microphone dictation stays at the top of the draft.
+
+After Stop, **Recording timeline** shows the original microphone and system replies in time order. Each quoted line has a source and approximate start and end times measured from the beginning of the recording. With multiple clips it also shows the clip number and the position within that clip. Overlapping ranges show when both channels were active. The times come from sound levels and sample counts. Noise can trigger detection, quiet words can be missed and several people can share the system channel.
+
+Review the timeline before sending. It can contain wording that dictation cleanup changed. Removing the video leaves the quoted text in the draft. If the editor cannot fit the timeline, the recorder attaches a text file instead. A failed playback transcription leaves the video available and shows a warning.
 
 Recording continues across five-minute boundaries. The helper keeps one capture open and splits the video into 4½-minute clips. The browser can split earlier to stay under the file size limit. Stop adds the clips in order. Recording ends when the draft reaches T3's attachment limit. Switching drafts or clicking the cross discards the video. The helper removes temporary files when the session ends. T3 can store or upload staged attachments to the selected environment.
 

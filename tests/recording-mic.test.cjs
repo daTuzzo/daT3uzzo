@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const splitRecordingMic = require("../web/lib/recording-mic.js");
 
 const limit = 300 * 16000;
+const timeline = Symbol.for("daT3uzzo.recordingTimeline");
 
 function fixture(t, key = { prepared: {}, cloudProvider: "cloud" }) {
   const calls = [];
@@ -302,4 +303,169 @@ test("stable keeps the native limit if a second worklet is unavailable", t => {
   s.node.send("limit");
   s.node.port.postMessage("stop");
   assert.deepEqual(s.counts(), { limits: 1, stops: 1, packets: 1 });
+});
+
+test("video sends timed speech while recording and flushes the last packet after Stop", async t => {
+  const { session, calls, take, recording, finish } = fixture(t);
+  const page = install(session);
+  const node = new page.AudioWorkletNode({}, "t3-pcm-capture");
+  const heard = [], recorded = [], started = Promise.withResolvers(), gate = Promise.withResolvers();
+  let tail;
+  take[timeline] = {
+    split(pcm, final) {
+      heard.push([pcm.length, final]);
+      if (final) return [tail];
+      if (!pcm[0]) return [];
+      if (pcm[0] === 1) return [{ start: 0, end: 1, pcm }];
+      tail = { start: 3, end: 4, pcm };
+      return [];
+    },
+    record({ start, end }, text) { recorded.push([start, end, text]); }
+  };
+  take.onCall = n => { if (n === 1) { started.resolve(); return gate.promise; } };
+  const send = data => node.port.dispatchEvent(new MessageEvent("message", { data }));
+  const frames = [new Float32Array(16000).fill(1), new Float32Array(32000), new Float32Array(16000).fill(2)];
+  session.state.phase = "recording";
+  send(frames[0]);
+  await started.promise;
+  send(frames[1]);
+  session.state.phase = "transcribing";
+  send(frames[2]);
+  send("stopped");
+  const text = finish(recording(...frames));
+  assert.equal(calls.length, 1);
+  gate.resolve();
+  assert.equal(await text, "1 2");
+  assert.deepEqual(heard, [[16000, false], [32000, false], [16000, false], [0, true]]);
+  assert.deepEqual(recorded, [[0, 1, "1"], [3, 4, "2"]]);
+  assert.deepEqual(calls.map(c => c.samples), [16000, 16000]);
+});
+
+test("video resumes at a failed segment without repeating successful requests or timestamps", async t => {
+  const { session, calls, take, recording, finish } = fixture(t, { prepared: null });
+  let flushes = 0;
+  const recorded = [];
+  take[timeline] = {
+    split(pcm, final) {
+      if (final) { flushes++; return [{ start: 9, end: 10, pcm: Float32Array.of(3) }]; }
+      return [{ start: 1, end: 2, pcm: pcm.slice(0, 1) }, { start: 4, end: 5, pcm: pcm.slice(1, 2) }];
+    },
+    record(segment, text) { recorded.push([segment.start, text]); }
+  };
+  take.onCall = n => { if (n === 2) throw new Error("offline"); };
+  const audio = Float32Array.of(1, 2, 3), uri = recording(audio);
+  splitRecordingMic(session, audio);
+  await assert.rejects(finish(uri), /offline/);
+  session.controller.transcriptionAbortController.abort();
+  session.controller.transcriptionAbortController = new AbortController();
+  assert.equal(await finish(uri), "1 2 3");
+  assert.equal(flushes, 1);
+  assert.deepEqual(calls.map(c => c.first), [1, 2, 2, 3]);
+  assert.deepEqual(recorded, [[1, "1"], [4, "2"], [9, "3"]]);
+  for (const call of calls) await assert.rejects(fetch(call.uri));
+});
+
+test("video waits for the native batch decision unless local streaming is already disabled", async t => {
+  for (const mode of ["forced", "batch", "stream"]) {
+    const { session, take, calls, recording, finish } = fixture(t, { prepared: {} });
+    const started = Promise.withResolvers(), recorded = [];
+    take[timeline] = {
+      batch: mode === "forced",
+      split: (pcm, final) => final ? [] : [{ start: 1, end: 2, pcm }],
+      record: (segment, text) => recorded.push(text)
+    };
+    take.onCall = () => started.resolve();
+    const frame = Float32Array.of(1);
+    splitRecordingMic(session, frame);
+    if (mode === "forced") await started.promise;
+    else await new Promise(setImmediate);
+    assert.equal(calls.length, mode === "forced" ? 1 : 0);
+    if (mode === "stream") {
+      take.stream = { finish: async () => "native" };
+      splitRecordingMic(session, frame);
+      assert.equal(await take.streaming.finish(), "native");
+      assert.deepEqual(calls, []);
+      assert.deepEqual(recorded, []);
+    } else {
+      assert.equal(await finish(recording(frame)), "1");
+      assert.deepEqual(recorded, ["1"]);
+      assert.equal(calls.length, 1);
+    }
+  }
+});
+
+test("a quiet video or blank recognition creates no microphone transcript entries", async t => {
+  for (const quiet of [true, false]) {
+    const { session, take, recording, finish } = fixture(t);
+    const recorded = [];
+    let sent = 0;
+    take.transcribe = async () => { sent++; return "  "; };
+    take[timeline] = {
+      split: (pcm, final) => final || quiet ? [] : [{ start: 0, end: 1, pcm }],
+      record: (segment, text) => recorded.push(text)
+    };
+    const frame = Float32Array.of(0);
+    session.state.phase = "transcribing";
+    splitRecordingMic(session, frame);
+    assert.equal(await finish(recording(frame)), "");
+    assert.equal(sent, quiet ? 0 : 1);
+    assert.deepEqual(recorded, []);
+  }
+});
+
+test("video uses the recording splitter's sample clock across a real pause", async t => {
+  const { session, take, calls, recording, finish } = fixture(t);
+  const recorded = [];
+  take[timeline] = {
+    split: require("../web/lib/recording-turns.js")(),
+    record: ({ start, end }, text) => recorded.push([start, end, text])
+  };
+  const pcm = new Float32Array(24000).fill(0.5, 0, 4800).fill(0.25, 20800);
+  splitRecordingMic(session, pcm.subarray(0, 16000));
+  session.state.phase = "transcribing";
+  splitRecordingMic(session, pcm.subarray(16000));
+  assert.equal(await finish(recording(pcm)), "0.5 0");
+  assert.deepEqual(calls.map(c => c.samples), [6720, 5120]);
+  assert.deepEqual(recorded, [[0, 0.42, "0.5"], [1.18, 1.5, "0"]]);
+});
+
+test("revoked consent suppresses in-flight video text and all queued segments", async t => {
+  const { session, take, calls, recording, finish } = fixture(t);
+  const recorded = [];
+  take[timeline] = {
+    split: (pcm, final) => final ? [] : [{ start: 0, end: 1, pcm }, { start: 2, end: 3, pcm }],
+    record: (segment, text) => recorded.push(text)
+  };
+  take.onCall = () => { session.key.grantId = null; };
+  const pcm = Float32Array.of(1, 2);
+  splitRecordingMic(session, pcm);
+  await assert.rejects(finish(recording(pcm)), { name: "AbortError" });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(recorded, []);
+});
+
+test("local video waits behind playback and rechecks consent before sending a queued segment", async t => {
+  for (const revoked of [false, true]) {
+    const { session, calls, take, recording, finish } = fixture(t, { prepared: {} });
+    const playback = Promise.withResolvers(), recorded = [];
+    let queued = 0;
+    take[timeline] = {
+      batch: true,
+      run(send) { queued++; return playback.promise.then(send); },
+      split: (pcm, final) => final ? [] : [{ start: 0, end: 1, pcm }],
+      record: (segment, text) => recorded.push(text)
+    };
+    const frame = Float32Array.of(1);
+    splitRecordingMic(session, frame);
+    const result = finish(recording(frame));
+    await new Promise(setImmediate);
+    assert.equal(queued, 1);
+    assert.equal(calls.length, 0);
+    if (revoked) session.key.grantId = null;
+    playback.resolve();
+    if (revoked) await assert.rejects(result, { name: "AbortError" });
+    else assert.equal(await result, "1");
+    assert.equal(calls.length, revoked ? 0 : 1);
+    assert.deepEqual(recorded, revoked ? [] : ["1"]);
+  }
 });

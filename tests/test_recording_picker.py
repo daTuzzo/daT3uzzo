@@ -18,6 +18,7 @@ class RecordingPicker(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(shutil.which("node"), "requires Node.js")
     def test_long_dictation_and_video(self):
         subprocess.run(["node", "--test", str(Path(__file__).with_name("recording-mic.test.cjs")),
+                        str(Path(__file__).with_name("recording-turns.test.cjs")),
                         str(Path(__file__).with_name("recording-flow.test.cjs"))], check=True)
 
     async def test_old_source_request_skips_app_metadata(self):

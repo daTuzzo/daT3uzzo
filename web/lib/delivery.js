@@ -42,7 +42,7 @@ function voiceDelivery() {
     const groups = new Map(), spans = [];
     // A caller can repeat the speaker verbatim. Ignore matches inside a recorder
     // quote even if the user later deletes their own words from the draft.
-    const playback = [...text.matchAll(/^System audio \(quoted playback(?:, clip \d+)?\)(?:\n> [^\n]*)+/gm)];
+    const playback = [...text.matchAll(/^(?:System audio \(quoted playback(?:, clip \d+)?\)|Recording timeline \(approximate MM:SS\.s from start\))(?:\n> [^\n]*)+/gm)];
     for (const data of row.takes) {
       if (!groups.has(data.words)) groups.set(data.words, []);
       groups.get(data.words).push(data);

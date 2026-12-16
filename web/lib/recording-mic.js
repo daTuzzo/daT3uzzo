@@ -1,11 +1,14 @@
 // One prepared transcriber per native take, retained by T3 for a retry. Leave the
 // controller in charge of streaming, transcript cleanup, Voice cues and the draft.
 const recordingMicTakes = new WeakMap();
+const recordingMicTimelineKey = Symbol.for("daT3uzzo.recordingTimeline");
 function splitRecordingMic(session, pcm) {
   try {
-    if (session?.state?.phase !== "recording" || session.disposed || !session.ownerKey ||
-        !session.key?.grantId) return;
+    if (!session?.key?.grantId || session.disposed || !session.ownerKey) return;
     const take = session.controller?.transcription;
+    // T3 marks the take transcribing before asking the worklet to flush its final packet.
+    const phase = session.state?.phase;
+    if (phase !== "recording" && !(phase === "transcribing" && take?.[recordingMicTimelineKey])) return;
     const signal = session.controller?.transcriptionAbortController?.signal;
     if (typeof signal?.throwIfAborted !== "function" || signal.aborted || !take || take.streaming || take.start ||
         typeof take.transcribe !== "function") return;
@@ -37,11 +40,57 @@ function prepareRecordingMic(session, take, captureSignal, cappedStream) {
     check(options.signal);
     const url = URL.createObjectURL(blob);
     try {
-      const text = await transcribe(url, options);
+      const text = (await transcribe(url, options)).trim();
       check(options.signal);
-      completed.push(text.trim());
+      completed.push(text);
       submitted += blob.size;
+      return text;
     } finally { URL.revokeObjectURL(url); }
+  }
+
+  const timeline = !cappedStream && take[recordingMicTimelineKey];
+  if (typeof timeline?.split === "function" && typeof timeline.record === "function") {
+    // A local stream can become ready after the first packet. Submit early only
+    // when the destination or the recorder guarantees batch transcription.
+    const early = key.cloudProvider || key.prepared === null || timeline.batch === true;
+    const remaining = [];
+    let flushed = false;
+    async function sendNext(options) {
+      const segment = remaining[0];
+      // T3's local recognizer accepts one request at a time across both tracks.
+      const send = () => submit(new Blob([segment.pcm], { type }), options);
+      const text = await (timeline.run ? timeline.run(send) : send());
+      remaining.shift();
+      if (text) {
+        try { timeline.record(segment, text); } catch { /* Keep the native transcript. */ }
+      }
+    }
+    function collect(pcm, final = false) {
+      if (flushed) return;
+      for (const segment of timeline.split(pcm, final)) {
+        remaining.push(segment);
+        if (early && !final && !failed) {
+          pending = pending.then(() => sendNext({ signal: captureSignal }));
+          pending.catch(() => { failed = true; });
+        }
+      }
+      flushed = final;
+    }
+    async function finishVideo(uri, options) {
+      check(options.signal);
+      if (take.streaming || (recordingUri && recordingUri !== uri)) return transcribe(uri, options);
+      recordingUri = uri;
+      collect(new Float32Array(), true);
+      const live = pending;
+      pending = null;
+      await live;
+      check(options.signal);
+      // Silence was omitted by split, so retry by segment, never by audio length.
+      while (remaining.length) await sendNext(options);
+      return completed.filter(Boolean).join(" ");
+    }
+    if (Reflect.set(take, "transcribe", finishVideo) && take.transcribe === finishVideo) return collect;
+    return;
   }
 
   async function finish(uri, options) {

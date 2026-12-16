@@ -264,7 +264,9 @@ def bundle(folder: Path | None = None, path: Path | None = None, *, local: bool 
                 files = (lib / "yin.js", lib / "prosody.js", lib / "dictation.js",
                          lib / "delivery.js", lib / "voice-display.js", m.path) if m.id == VOICE_CUES else (m.path,)
                 if m.id == RECORDER:
-                    files = (lib / "recording-picker.js", m.path)
+                    files = (lib / "recording-picker.js", lib / "recording-turns.js", m.path)
+                    if not _mod_on(state, "long-dictation"):
+                        files = (lib / "recording-mic.js", *files)
                 if m.id == "long-dictation":
                     files = (lib / "recording-mic.js", m.path)
                 code = "\n".join(path.read_text(encoding="utf-8") for path in files)
