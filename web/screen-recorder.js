@@ -189,20 +189,27 @@ else (() => {
     return ws;
   }
 
-  // Read the same persistent chat owner as Voice cues. T3 can reuse the form across threads.
-  function draft(form) {
+  function composerState(form, pick) {
     const key = Object.keys(form).find(k => k.startsWith("__reactFiber$"));
     let fiber = form[key];
     for (let depth = 0; fiber && depth < 40; depth++, fiber = fiber.return) {
       for (let hook = fiber.memoizedState; hook; hook = hook.next) {
-        const ref = hook.memoizedState?.current;
-        const input = ref?.input;
-        if (input?.persistentDraft && typeof input.ownerKey === "string" &&
-            !input.ownerKey.includes(":question-") && typeof input.commitDraft === "function") return ref;
+        const found = pick(hook.memoizedState);
+        if (found) return found;
       }
     }
   }
 
+  // Read the same persistent chat owner as Voice cues. T3 can reuse the form across threads.
+  function draft(form) {
+    return composerState(form, state => {
+      const ref = state?.current, input = ref?.input;
+      return input?.persistentDraft && typeof input.ownerKey === "string" &&
+        !input.ownerKey.includes(":question-") && typeof input.commitDraft === "function" ? ref : undefined;
+    });
+  }
+
+  const sendButton = 'button[type="submit"]';
   const fileInput = 'input[type="file"][multiple]';
   const startMic = 'button[aria-label="Start voice input"]:not(:disabled)';
   const stopMic = 'button[aria-label="Stop voice input"]';
@@ -228,6 +235,7 @@ else (() => {
     // Local speech accepts only one operation. Interleave both channels one
     // turn at a time, so a busy playback track cannot block the entire mic.
     let local = Promise.resolve();
+    let mic, partial = false;
     function run(task) {
       if (destination.session?.key?.cloudProvider) return task();
       const request = local.then(task);
@@ -247,6 +255,34 @@ else (() => {
         destination = { ...ref };
         grant = destination.session.key?.grantId;
       }
+      holdSend(ref?.session);
+    }
+    // While T3 dictates, every way to send ends in this queue, and T3 releases it with the
+    // transcript. That is before the clips are ready, so keep the send for attach().
+    function holdSend(session) {
+      const queue = session?.queueSubmission;
+      if (mic || typeof queue !== "function" || session.ownerKey !== initial.input.ownerKey) return;
+      mic = session;
+      mic.queueSubmission = (owner, submit) => {
+        if (owner !== initial.input.ownerKey) return queue.call(mic, owner, submit);
+        const queued = queue.call(mic, owner, () => { job.send = submit; });
+        if (queued) {
+          job.asked = submit;
+          job.stop();
+        }
+        return queued;
+      };
+    }
+    function dictating() {
+      return !!mic && !mic.disposed && mic.ownerKey === initial.input.ownerKey &&
+        ["preparing", "recording", "transcribing", "post-processing"].includes(mic.state?.phase);
+    }
+    // Ends the hold. A message that did not go out is still in the draft, so say so.
+    function close(error) {
+      abort.abort();
+      if (mic) delete mic.queueSubmission;
+      requestAnimationFrame(scan); // The composer may have lost its support during the recording.
+      return [error, job.asked && "Your message was not sent. It is still in the draft."].filter(Boolean).join(" ");
     }
     function note(source, offset, segment, text) {
       if (abort.signal.aborted || !text.trim()) return;
@@ -356,6 +392,7 @@ else (() => {
         controls.clock.textContent = "Transcribing system audio…";
       await pending;
       const waitUntil = performance.now() + 135000 * (parts.length + 1);
+      let frozen = 0;
       async function insert() {
         if (active !== job) return;
         if (!same()) return end();
@@ -366,6 +403,8 @@ else (() => {
           controls.clock.textContent = "Dictating…";
           return setTimeout(insert, 100);
         }
+        // The picker returns a render after T3 releases the send.
+        if (!form.querySelector(fileInput) && job.asked && frozen++ < 50) return setTimeout(insert, 100);
         if (!form.querySelector(fileInput)) return end("This chat no longer accepts attachments.");
         const transfer = new DataTransfer();
         for (const { clip } of parts) transfer.items.add(clip);
@@ -403,13 +442,31 @@ else (() => {
         if (active !== job || !same()) return end();
         const target = form.querySelector(fileInput);
         if (!target) return end("This chat no longer accepts attachments.");
+        // T3 drops a queued send when it hears no speech. The clip and typed text still go out.
+        const send = partial ? undefined : job.send ??
+          (mic?.state?.phase === "error" && mic.state.errorCode === "no-speech" ? job.asked : undefined);
+        const chips = attachedFiles(draft(form).input) + transfer.files.length;
         target.files = transfer.files;
         target.dispatchEvent(new Event("change", { bubbles: true }));
+        if (send) {
+          // T3 can stage files asynchronously, and it uploads them itself once they are in the draft.
+          for (let tries = 0; ; tries++) {
+            await new Promise(resolve => setTimeout(resolve, 50));
+            if (active !== job) return;
+            if (!same()) return end();
+            if (attachedFiles(draft(form).input) >= chips && !form.querySelector(sendButton)?.disabled) break;
+            if (tries >= 200) return end("T3 did not accept the recording in time.");
+          }
+          job.asked = undefined;
+        }
         end([...warnings].join(" "));
+        send?.(draft(form).input.readDraft().text);
       }
       insert();
     }
-    return { bindMic, startVoice, add, attach, cancel: () => abort.abort(), warn: text => warnings.add(text),
+    return { bindMic, startVoice, add, attach, close, dictating, warn: text => warnings.add(text),
+      // Footage is missing. Attach the rest, but leave the message for review.
+      lose(text) { partial = true; warnings.add(text); },
       get count() { return parts.length; } };
   }
 
@@ -417,9 +474,12 @@ else (() => {
     return Array.from(crypto.getRandomValues(new Uint8Array(8)), b => b.toString(16).padStart(2, "0")).join("");
   }
 
+  function attachedFiles(input) {
+    return input.readDraft?.()?.text.match(/t3-context:\/\/v1\/(?:file|image)\//g)?.length ?? 0;
+  }
+
   function availableParts(initial) {
-    const text = initial.input.readDraft?.()?.text ?? "";
-    return Math.max(0, 100 - (text.match(/t3-context:\/\/v1\/(?:file|image)\//g)?.length ?? 0));
+    return Math.max(0, 100 - attachedFiles(initial.input));
   }
 
   function begin(form, controls, options) {
@@ -437,8 +497,8 @@ else (() => {
     let size = 0, bytes = 0, started, finishing, ready, stopAt, port, session, deadline, elapsed = 0;
     const same = () => form.isConnected && controls.isConnected && draft(form)?.input.ownerKey === owner;
     const ownsMic = () => session && !session.disposed && session.ownerKey === owner;
-    const job = active = { form, stop, wantText, discard: () => end() };
-    const parts = recordingParts(form, controls, initial, job, same, end);
+    const job = active = { form, stop, wantText, discard: () => end(), get live() { return started !== undefined; } };
+    const parts = job.parts = recordingParts(form, controls, initial, job, same, end);
     function limit(ms, text) {
       clearTimeout(deadline);
       deadline = setTimeout(() => end(text), ms);
@@ -449,7 +509,7 @@ else (() => {
     function end(error) {
       if (active !== job) return;
       active = null;
-      parts.cancel();
+      error = parts.close(error);
       clearTimeout(deadline);
       clearInterval(tick);
       unhook();
@@ -524,7 +584,7 @@ else (() => {
     function complete(warning) {
       if (active !== job) return;
       if (!parts.count || !same()) return end(warning || "Incomplete recording.");
-      if (warning) parts.warn(warning);
+      if (warning) parts.lose(warning);
       if (parts.count >= maxParts) parts.warn("Recording reached the draft attachment limit.");
       finishing = true;
       unhook();
@@ -629,8 +689,9 @@ else (() => {
     let display, mic, mix, current, session, finishing, started, tick;
     const same = () => form.isConnected && controls.isConnected && draft(form)?.input.ownerKey === owner;
     const ownsMic = () => session && !session.disposed && session.ownerKey === owner;
-    const job = active = { form, stop: () => finish(), wantText, discard: () => end() };
-    const parts = recordingParts(form, controls, initial, job, same, end);
+    const job = active = { form, stop: () => finish(), wantText, discard: () => end(),
+      get live() { return started !== undefined; } };
+    const parts = job.parts = recordingParts(form, controls, initial, job, same, end);
     function bindVoice() {
       if (!mic || session) return;
       const ref = draft(form);
@@ -648,7 +709,7 @@ else (() => {
     function end(error) {
       if (active !== job) return;
       active = null;
-      parts.cancel();
+      error = parts.close(error);
       bindVoice();
       for (const r of current?.recorders ?? []) if (r.state !== "inactive") r.stop();
       release();
@@ -747,7 +808,7 @@ else (() => {
       sealed = sealed.then(() => flushed).then(() => {
         if (active !== job) return;
         if (!part.bytes || part.bytes > 50 * 1024 * 1024)
-          return parts.warn("The browser could not save one recording clip.");
+          return parts.lose("The browser could not save one recording clip.");
         const code = clipCode();
         const mime = (part.recorder.mimeType || type || "video/webm").split(";")[0];
         const name = prefix + code + (mime === "video/mp4" ? ".mp4" : ".webm");
@@ -766,7 +827,7 @@ else (() => {
       const previous = current;
       try { current = openPart(); }
       catch {
-        parts.warn("The browser could not start another clip.");
+        parts.lose("The browser could not start another clip.");
         return void finish();
       }
       seal(previous);
@@ -840,19 +901,42 @@ else (() => {
     actions.before(bar);
   }
 
-  // While a clip is pending, Send stops recording. Only a later press sends the reviewed draft.
+  // Repeat the press on T3's own controls, so a modifier keeps its meaning.
+  function pressSend(form, { type, target, code, ctrlKey, metaKey, altKey }) {
+    const init = { bubbles: true, cancelable: true, ctrlKey, metaKey, altKey };
+    if (type === "keydown" && (ctrlKey || metaKey) && target.isConnected)
+      target.dispatchEvent(new KeyboardEvent("keydown", { ...init, key: "Enter", code }));
+    else form.querySelector(sendButton)?.dispatchEvent(new MouseEvent("click", init));
+  }
+
+  // Send stops the recording and goes out with its clips. Only Stop leaves the draft for review.
+  // T3's Send button handles the click and cancels the submit event, so watch both.
   function guard(event) {
     if (!active) return;
     if (event.key === "Escape") return active.discard();
-    if (!active.form.contains(event.target)) return;
-    if (event.type === "keydown") {
+    const { form, parts } = active;
+    if (parts.dictating() || !form.contains(event.target)) return;
+    let send = true;
+    if (event.type === "click") {
+      if (!event.target.closest(sendButton)) return;
+    } else if (event.type === "keydown") {
+      // An open suggestion menu owns Enter.
       if (event.key !== "Enter" || event.shiftKey || event.isComposing ||
-          event.target.closest("button,select,input")) return;
+          event.target.closest("button,select,input,[aria-activedescendant]")) return;
+      if (!event.ctrlKey && !event.metaKey) {
+        const key = composerState(form, state => typeof state?.sendShortcut === "string" && state.sendShortcut);
+        if (key === "mod-enter" ||
+            key === "mod-enter-multiline" && /[\r\n]/.test(draft(form)?.input.readDraft().text)) return;
+        send = !!key; // Without the setting, Enter could mean a new line. Only stop.
+      }
     }
     event.preventDefault();
     event.stopImmediatePropagation();
+    if (!active.live) return; // T3 also ignores Send while its microphone starts.
+    if (send) active.send = active.asked = () => pressSend(form, event);
     active.stop();
   }
+  window.addEventListener("click", guard, true);
   window.addEventListener("submit", guard, true);
   window.addEventListener("keydown", guard, true);
   window.addEventListener("pagehide", () => active?.discard());
@@ -862,7 +946,8 @@ else (() => {
       const mounted = actions?.parentElement.querySelector(".dt-rec");
       const supported = actions && form.querySelector(fileInput) && draft(form);
       if (supported && !mounted) mount(form, actions);
-      else if (!supported && mounted) mounted.remove();
+      // T3 takes the file picker away while a queued send freezes the draft. Keep a live recording.
+      else if (!supported && mounted && active?.form !== form) mounted.remove();
     }
   }
   function install() {

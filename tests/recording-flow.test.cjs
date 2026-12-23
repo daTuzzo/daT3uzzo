@@ -10,16 +10,19 @@ const script = ["../web/lib/recording-turns.js", "../web/screen-recorder.js"]
 
 function page({ browser = false, system = true, systemText = true, mic = false, apple = false,
     reject = false, firstGrant = false, busy = false, silent = false, share = true, deferred = false,
-    dialogue = false, prompt = "Check this." } = {}) {
-  let socket, clock = 1, handler, stopped = 0, port, pickerCount = 0;
+    dialogue = false, chips = false, sendShortcut = "enter", prompt = "Check this." } = {}) {
+  let socket, clock = 1, handler, stopped = 0, port, pickerCount = 0, controls, scan, frozen = false;
+  const pressed = [], listeners = {};
   const requests = [], files = [], warnings = [], commits = [], transcribed = [], timers = new Set();
   const options = { source: "main", mic, system, systemText };
   const button = () => ({ click() { this.onclick?.({ isTrusted: true }); } });
   const buttons = [button(), button(), button()];
   const element = () => ({ style: {}, dataset: {}, isConnected: true, setAttribute() {}, removeAttribute() {},
     getBoundingClientRect: () => ({ top: 50, left: 10 }), querySelectorAll: () => buttons,
-    querySelector: () => ({}), append: el => warnings.push(el.textContent), remove() {} });
-  const actions = { before() {}, parentElement: { querySelector() {} } };
+    querySelector: () => ({}), append: el => warnings.push(el.textContent), remove() { this.isConnected = false; } });
+  const actions = { before(bar) { controls = bar; },
+    parentElement: { querySelector: () => controls?.isConnected ? controls : null } };
+  const send = { disabled: false, dispatchEvent: event => pressed.push(event) };
   class Transfer {
     files = [];
     items = { add: file => this.files.push(file) };
@@ -42,6 +45,14 @@ function page({ browser = false, system = true, systemText = true, mic = false, 
         return "Speaker " + transcribed.length + "\nSecond line";
       } }) }), releaseRecording() {}
     } };
+    // T3 stops the mic, freezes the draft and releases the send with the transcript.
+    queueSubmission(owner, submit) {
+      this.queued = submit;
+      this.state.phase = "transcribing";
+      frozen = true;
+      port?.("stopped");
+      return true;
+    }
     dispose() { this.disposed = true; }
   }
   const session = new Session({ prepared: apple ? null : {}, grantId: "granted" });
@@ -70,11 +81,17 @@ function page({ browser = false, system = true, systemText = true, mic = false, 
     }
   };
   const ref = { input, session: firstGrant ? null : session, clientSettings: {} };
-  const attachment = { dispatchEvent() { files.push(...this.files); } };
+  const attachment = { dispatchEvent() {
+    files.push(...this.files);
+    if (chips) prompt += this.files.map(file => " [" + file.name + "](t3-context://v1/file/x)").join("");
+  } };
   const form = {
-    isConnected: true, __reactFiber$test: { memoizedState: { memoizedState: { current: ref } } },
+    isConnected: true, __reactFiber$test: { memoizedState: { memoizedState: { current: ref },
+      next: { memoizedState: { sendShortcut } } } },
+    contains: () => true,
     querySelector(selector) {
-      if (selector.startsWith("input")) return attachment;
+      if (selector.startsWith("input")) return frozen ? null : attachment;
+      if (selector.includes("submit")) return send;
       if (selector.includes("Start voice")) return { async click() {
         ref.session = session;
         session.ownerKey = input.ownerKey;
@@ -143,7 +160,10 @@ function page({ browser = false, system = true, systemText = true, mic = false, 
     MediaStream: class {}, MediaRecorder: Recorder, AudioWorkletNode: class { port = new EventTarget(); },
     __DAT3UZZO__: { port: 1234, token: "test", screenCapture: !browser },
     pickerCSS: "", recordingPicker: picker, browserRecordingPicker: picker,
-    addEventListener() {}, requestAnimationFrame: fn => queueMicrotask(fn), MutationObserver: class { observe() {} },
+    addEventListener(type, fn) { listeners[type] = fn; }, requestAnimationFrame: fn => queueMicrotask(fn),
+    MutationObserver: class { constructor(fn) { scan = fn; } observe() {} },
+    MouseEvent: class extends Event { constructor(type, init) { super(type, init); this.ctrlKey = init.ctrlKey; } },
+    KeyboardEvent: class extends Event { constructor(type, init) { super(type, init); this.key = init.key; } },
     document: { head: { append() {} }, body: {}, createElement: element, querySelectorAll: () => [form] },
     setInterval(fn) { handler = fn; return 1; }, clearInterval() { handler = null; },
     setTimeout(fn, delay) {
@@ -165,7 +185,23 @@ function page({ browser = false, system = true, systemText = true, mic = false, 
     socket.onmessage({ data: item instanceof ArrayBuffer ? item : JSON.stringify(item) });
   }
   return {
-    session, ref, files, commits, warnings, transcribed, requests, recorders, micRequests,
+    session, ref, files, commits, warnings, transcribed, requests, recorders, micRequests, pressed,
+    mutate() { scan(); },
+    // Presses Send, or a key in the editor, and reports whether the recorder kept it from T3.
+    press(type, { menu = false, ...keys } = {}) {
+      let kept = false;
+      const target = { isConnected: true, dispatchEvent: event => pressed.push(event), closest: selector =>
+        selector === 'button[type="submit"]' ? type === "click" : menu && selector.includes("activedescendant") };
+      listeners[type]({ type, target, ...keys, preventDefault() { kept = true; }, stopImmediatePropagation() {} });
+      return kept;
+    },
+    release(words) {
+      if (words) prompt += " " + words;
+      session.state.phase = "idle";
+      session.queued(prompt);
+      setImmediate(() => { frozen = false; });
+    },
+    fail(errorCode) { session.state = { phase: "error", errorCode }; frozen = false; },
     get prompt() { return prompt; }, get pickerCount() { return pickerCount; }, get stopped() { return stopped; },
     ready(continuous = true) {
       socket.onopen();
@@ -183,7 +219,7 @@ function page({ browser = false, system = true, systemText = true, mic = false, 
       }
       if (!legacy) receive({ type: "part", part, duration: 270 });
     },
-    done() { receive({ type: "done" }); },
+    done() { receive({ type: "done" }); }, lost() { socket.onclose(); },
     stop() { buttons[0].click(); }, cancel() { buttons[2].click(); },
     edit(text) { prompt = text; }, clean() { for (const t of timers) clearTimeout(t); }
   };
@@ -341,4 +377,133 @@ test("browser rotates without a second picker and puts playback into the prompt"
   await settle(() => p.files.length === 2);
   assert.equal(p.pickerCount, 1);
   assert.match(p.prompt, /System audio \| Speaker 1[\s\S]+System audio \| Speaker 2/);
+});
+
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function sent(check) {
+  for (let i = 0; i < 60 && !check(); i++) await wait(20);
+  assert.ok(check(), "the message was not sent");
+}
+const video = { mic: false, system: false, systemText: false, chips: true };
+
+test("a send pressed while T3 dictates waits for the clip, whichever finishes first", async t => {
+  for (const clipFirst of [false, true]) {
+    const p = page({ ...video, mic: true }), out = [];
+    t.after(() => p.clean());
+    p.ready();
+    await next();
+    p.session.queueSubmission("env:1", text => out.push({ text, files: p.files.length }));
+    assert.ok(p.requests.includes("stop"));
+    p.mutate(); // T3 took the file picker away. The live controls must survive that.
+    await next();
+    if (clipFirst) { p.part(1); p.done(); p.release("Words."); }
+    else {
+      p.release("Words.");
+      await wait(20);
+      assert.deepEqual(out, []);
+      p.part(1); p.done();
+    }
+    await sent(() => out.length);
+    await wait(80);
+    assert.equal(out.length, 1);
+    assert.equal(out[0].files, 1);
+    assert.match(out[0].text, /^Check this\. Words\. \[Screen-display-mic-/);
+    assert.deepEqual(p.warnings, []);
+    assert.equal(Object.hasOwn(p.session, "queueSubmission"), false);
+  }
+});
+
+test("Send without dictation goes out with the clip on desktop and in the browser", async t => {
+  for (const browser of [false, true]) {
+    for (const [type, keys, repeated] of [["click", { ctrlKey: true }, "click"], ["submit", {}, "click"],
+      ["keydown", { key: "Enter" }, "click"], ["keydown", { key: "Enter", ctrlKey: true }, "keydown"]]) {
+      const p = page({ ...video, browser });
+      t.after(() => p.clean());
+      if (browser) await next(); else p.ready();
+      assert.equal(p.press(type, keys), true);
+      assert.equal(p.pressed.length, 0);
+      if (!browser) { p.part(1); p.done(); }
+      await sent(() => p.pressed.length);
+      assert.equal(p.files.length, 1);
+      assert.equal(p.pressed.length, 1);
+      assert.equal(p.pressed[0].type, repeated);
+      if (type === "click") assert.equal(p.pressed[0].ctrlKey, true);
+      assert.deepEqual(p.warnings, []);
+    }
+  }
+});
+
+test("Send while the clip is saving still waits for it, and Stop alone never sends", async t => {
+  for (const send of [true, false]) {
+    const p = page(video);
+    t.after(() => p.clean());
+    p.ready();
+    p.stop();
+    if (send) assert.equal(p.press("click"), true);
+    p.part(1); p.done();
+    await settle(() => p.files.length);
+    await wait(150);
+    assert.equal(p.pressed.length, send ? 1 : 0);
+  }
+});
+
+test("Send before the recording starts does nothing", async t => {
+  const p = page(video);
+  t.after(() => p.clean());
+  assert.equal(p.press("click"), true);
+  p.ready();
+  assert.equal(p.requests.includes("stop"), false);
+});
+
+test("Enter keeps its other meanings during a recording", async t => {
+  for (const [option, keys] of [[{ sendShortcut: "mod-enter" }], [{}, { shiftKey: true }], [{}, { menu: true }],
+    [{ sendShortcut: "mod-enter-multiline", prompt: "Two\nlines" }]]) {
+    const p = page({ ...video, ...option });
+    t.after(() => p.clean());
+    p.ready();
+    assert.equal(p.press("keydown", { key: "Enter", ...keys }), false);
+    assert.equal(p.requests.includes("stop"), false);
+  }
+  // Without T3's setting Enter could be a new line, so it only stops.
+  const p = page({ ...video, sendShortcut: null });
+  t.after(() => p.clean());
+  p.ready();
+  p.press("keydown", { key: "Enter" });
+  p.part(1); p.done();
+  await settle(() => p.files.length);
+  await wait(120);
+  assert.equal(p.pressed.length, 0);
+});
+
+test("a message never goes out without its words or its footage", async t => {
+  const failures = {
+    transcript(p) { p.fail("transcription-failed"); p.part(1); p.done(); },
+    footage(p) { p.release("Words."); p.part(1); p.lost(); },
+    discard(p) { p.cancel(); p.release("Words."); }
+  };
+  for (const [name, fail] of Object.entries(failures)) {
+    const p = page({ ...video, mic: true }), out = [];
+    t.after(() => p.clean());
+    p.ready();
+    await next();
+    p.session.queueSubmission("env:1", text => out.push(text));
+    fail(p);
+    await sent(() => p.warnings.length);
+    await wait(120);
+    assert.deepEqual(out, [], name);
+    assert.match(p.warnings[0], /Your message was not sent\. It is still in the draft\.$/, name);
+    assert.equal(p.files.length, name === "discard" ? 0 : 1, name);
+  }
+});
+
+test("a silent recording still goes out, although T3 drops its queued send", async t => {
+  const p = page({ ...video, mic: true }), out = [];
+  t.after(() => p.clean());
+  p.ready();
+  await next();
+  p.session.queueSubmission("env:1", text => out.push(text));
+  p.fail("no-speech");
+  p.part(1); p.done();
+  await sent(() => out.length);
+  assert.match(out[0], /^Check this\. \[Screen-display-mic-/);
 });

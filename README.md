@@ -16,7 +16,7 @@ Both screenshots come from the stand-in test page in `eval/`, with made-up text.
 |---|---|---|
 | **Read aloud** (`t3-read-aloud`) | browser + helper | A speaker button on each finished reply. It reads the reply aloud, with a player (play, pause, seek, speed), word highlighting, follow-along scrolling and saved audio. |
 | **Sidebar peek** (`sidebar-peek`) | browser | While the main sidebar is closed, pointing at its button slides it in over the page. It slides away when the pointer leaves it, or after you open a thread from it. |
-| **Screen recorder** (`screen-recorder`) | desktop or browser, opt-in | Record a display or window and dictate a prompt. Stop adds the clip to the draft for review. |
+| **Screen recorder** (`screen-recorder`) | desktop or browser, opt-in | Record a display or window and dictate a prompt. Send sends the message with the clip. Stop adds the clip to the draft for review. |
 | **Long dictation** (`long-dictation`) | desktop or browser | Split long microphone recordings into five-minute transcription requests, with or without video. |
 | **Voice cues** (`voice-cues`) | browser + helper, opt-in | Click the waveform beside Copy on a dictated message to see its measurements. Learns your usual pace and pitch locally. Optional English word timing, recording archive and personal training. |
 | **Usage periods** (`usage-periods`) | client patch, optional | The Usage page with 180 days, 1 year and a custom range. Advanced: see [Client patches](#client-patches-advanced-optional). |
@@ -106,7 +106,9 @@ When enabled, transcription sends playback to your T3 Voice destination. Recordi
 
 After Stop, **Recording timeline** shows the original microphone and system replies in time order. Each quoted line has a source and approximate start and end times measured from the beginning of the recording. With multiple clips it also shows the clip number and the position within that clip. Overlapping ranges show when both channels were active. The times come from sound levels and sample counts. Noise can trigger detection, quiet words can be missed and several people can share the system channel.
 
-Review the timeline before sending. It can contain wording that dictation cleanup changed. Removing the video leaves the quoted text in the draft. If the editor cannot fit the timeline, the recorder attaches a text file instead. A failed playback transcription leaves the video available and shows a warning.
+**Send** during a recording stops it, waits for the clips and the dictation, and sends them in one message. If dictation fails or footage is missing, the message stays in the draft. Discarding the recording also cancels that send.
+
+Press Stop instead of Send to review the timeline first. It can contain wording that dictation cleanup changed. Removing the video leaves the quoted text in the draft. If the editor cannot fit the timeline, the recorder attaches a text file instead. A failed playback transcription leaves the video available and shows a warning.
 
 Recording continues across five-minute boundaries. The helper keeps one capture open and splits the video into 4½-minute clips. The browser can split earlier to stay under the file size limit. Stop adds the clips in order. Recording ends when the draft reaches T3's attachment limit. Switching drafts or clicking the cross discards the video. The helper removes temporary files when the session ends. T3 can store or upload staged attachments to the selected environment.
 
