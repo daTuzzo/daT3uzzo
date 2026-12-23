@@ -23,8 +23,8 @@ class ContinuousRecording(unittest.IsolatedAsyncioTestCase):
 
     def test_one_encoder_covers_all_platforms_and_both_audio_backends(self):
         for source in ("hmonitor=17", "hwnd=55", "avfoundation=1", "x11display=1600x900+0+0",
-                       "x11window=0xff"):
-            args = recorder.capture_args(source, self.root / "v-%03d.ts", 3)
+                       "x11window=0xff", "scwindow=5"):
+            args = recorder.capture_args(source, self.root / "v-%03d.ts", 3, size=(952, 716))
             self.assertEqual(args[args.index("-t") + 1], "812")
             self.assertEqual(args[args.index("-segment_time") + 1], "270")
             self.assertIn("flush_packets=1", args)

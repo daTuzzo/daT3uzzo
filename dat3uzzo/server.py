@@ -16,6 +16,7 @@ import json
 import logging
 import logging.handlers
 import os
+import sys
 import time
 from http import HTTPStatus
 from urllib.parse import parse_qs, urlsplit
@@ -457,6 +458,9 @@ async def run() -> None:
         log.info("patch %s: %s", version, outcome)
     (config.data_dir() / "helper.pid").write_text(str(os.getpid()), encoding="utf-8")
     updater.on_helper_started()
+    if sys.platform == "darwin":
+        from . import mac_capture
+        mac_capture.build_in_background()  # app windows and system audio for the recorder
     async with serve(handler, config.HOST, config.PORT, process_request=process_request,
                      max_size=2**20, ping_interval=20, ping_timeout=60):
         watcher = asyncio.create_task(patcher.watch(home, block, on_t3_update=updater.notify_t3_update))

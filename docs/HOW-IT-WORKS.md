@@ -7,7 +7,7 @@ This page holds the details behind the [README](../README.md): how the add-ons s
 - **The helper**, `python -m dat3uzzo serve`: a Python process on `127.0.0.1:47613`. It serves the add-on bundle at `/dat3uzzo.js`, speaks replies on `/speak`, answers settings on `/settings`, flips switches on `/ui`, and keeps T3 Code patched.
 - **The loader block** in T3 Code's page, between `<!-- dat3uzzo:start -->` and `<!-- dat3uzzo:end -->`. It sets `window.__DAT3UZZO__` (the port and the token), fetches `/dat3uzzo.js` and runs it as an inline script. The desktop window's Content-Security-Policy allows inline scripts and `http:` connections, but no script files from other origins. If the helper is down, the fetch fails quietly, retries for about 20 minutes, and T3 Code works as before.
 - **The bundle**: the switches script (`dat3uzzo/ui_control.js`) first, then each enabled `web/*.js` add-on as its own `<script>` element in its own error guard.
-- **The state folder**, `%LOCALAPPDATA%\dat3uzzo\` (`~/.local/share/dat3uzzo` elsewhere): `token`, `ui.json` (the switches), `update.json` (self-update preference and last check/update records), `origins.json`, `backups\`, `cache\` (saved audio), `custom-frontend\` and `custom-frontend.json` (custom frontend mode), `client-patches.json`, `client-patch.json`, `client-patch\` (staged archives) and `dat3uzzo.log`.
+- **The state folder**, `%LOCALAPPDATA%\dat3uzzo\` (`~/.local/share/dat3uzzo` elsewhere): `token`, `ui.json` (the switches), `update.json` (self-update preference and last check/update records), `origins.json`, `backups\`, `cache\` (saved audio), `custom-frontend\` and `custom-frontend.json` (custom frontend mode), `bin/` (the macOS capture program), `client-patches.json`, `client-patch.json`, `client-patch\` (staged archives) and `dat3uzzo.log`.
 
 ## How it survives updates
 
@@ -244,6 +244,18 @@ Allow only origins you trust. Any script on an allowed origin can make the helpe
 
 The first release of this project was called t3-read-aloud. `install` moves such an install by itself: it stops the old helper with its own token, moves its state folder to `%LOCALAPPDATA%\dat3uzzo` (the token, the switches, the backups and the client patch records), replaces each old loader block with the new one at the same byte size, and removes the old Startup shortcut. A backup of an original `server.asar` stays recognised as the original, because the client folder that identifies it does not include `index.html`. `tests/test_migrate.py` covers it.
 
+## Screen recording on macOS
+
+FFmpeg's AVFoundation input records whole displays only. It hears system audio only through a loopback device such as BlackHole. `dat3uzzo/mac_capture.swift` fills both gaps with ScreenCaptureKit, the system's capture framework.
+
+- The helper compiles it with `swiftc` into `bin/capture-<hash>` in the state folder, during `install` or in the background when the helper starts. The hash comes from the source, so an update that changes it builds again and removes the old copy.
+- It first asks `xcode-select -p` whether the command line tools are installed. Without them it does not build, because the `/usr/bin/swiftc` shim would open the system's install dialog.
+- `capture windows --icons` lists the app windows on screen. The picker shows them under **Apps** with each app's icon. `capture shot <id>` makes a picker still.
+- `capture video <id>` writes the frame size on one line, then raw BGRA frames at 12 per second. FFmpeg reads them on stdin and encodes them like any other source. The newest frame repeats while the window is still, so time keeps moving.
+- `capture audio` writes system audio as 16 kHz mono PCM, the same format as the Windows loopback track. The helper places the samples by time and fills gaps with silence.
+- A window key is `window-<window id>-<pid>`. As on Windows, a recording starts only when that exact window is still on screen and owned by that process.
+- Screen recording permission belongs to the app that started the helper, as with FFmpeg. If it is missing, the recorder says so.
+
 ## Decisions and rejected options
 
 - **Add-ons with a local helper**: chosen. It keeps working across every T3 Code update without a rebuild, and each add-on has an off switch.
@@ -258,4 +270,7 @@ The first release of this project was called t3-read-aloud. `install` moves such
 - **The token pasted into the userscript**: rejected. A copy would sit in the browser's extension storage, and a removed origin would keep it.
 - **Every loopback origin gets the token**: rejected. Any local dev server page could then take it.
 - **Patching the macOS app, the Linux AppImage or the deb in place**: rejected. macOS seals `app.asar` with the app's code signature, the AppImage is read-only, and the deb is owned by root. Instead, custom frontend mode extracts the installed client into a separate folder that T3 Code loads after the user's one-time **Trust and Use** approval.
+- **ScreenCaptureKit through a small compiled Swift program on macOS**: chosen. It records single windows and system audio without a loopback device. Without the Xcode command line tools, FFmpeg alone still records displays.
+- **ScreenCaptureKit through PyObjC**: rejected. It adds large dependencies, and copying every frame through Python costs CPU.
+- **A prebuilt macOS binary in the repo**: rejected. It cannot be reviewed like source, and Gatekeeper would quarantine a downloaded copy.
 - **Client patches on by default**: rejected. A build needs Git, Node.js and a clone of T3 Code's repo, so a new install starts with none.
