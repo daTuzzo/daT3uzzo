@@ -270,6 +270,15 @@ class Recorder(unittest.IsolatedAsyncioTestCase):
         shot.assert_called_once_with(5)
 
 
+class AudioTiming(unittest.TestCase):
+    def test_continuous_takes_keep_system_audio_in_time_past_five_minutes(self):
+        rate = recorder.RATE
+        with tempfile.TemporaryFile() as file:
+            recorder._write_at_time(file, b"\x01\x02" * 10, time.monotonic() - 400, seconds=900)
+            self.assertGreater(file.tell() // 2, (recorder.LIMIT + 1) * rate)
+            self.assertLessEqual(file.tell() // 2, 401 * rate)
+
+
 @unittest.skipUnless(sys.platform == "darwin" and mac_capture.supported() and mac_capture.compiler(),
                      "needs macOS 13 and the Xcode command line tools")
 class RealBuild(unittest.TestCase):

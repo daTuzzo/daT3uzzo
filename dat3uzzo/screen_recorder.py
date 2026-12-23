@@ -633,16 +633,16 @@ def _ffmpeg_system_track(folder: Path, plat: str, device: str, exe: str, seconds
                     f.truncate(size - 1)
 
 
-def _write_at_time(file, samples: bytes, start: float) -> None:
+def _write_at_time(file, samples: bytes, start: float, seconds: int = LIMIT) -> None:
     """Write 16 kHz s16le samples where they belong in time. A gap of silence stays silent."""
-    offset = min(int((time.monotonic() - start) * RATE), RATE * (LIMIT + 1)) - len(samples) // 2
+    offset = min(int((time.monotonic() - start) * RATE), RATE * (seconds + 1)) - len(samples) // 2
     if offset > file.tell() // 2 + RATE // 8:
         file.seek(offset * 2)
     file.write(samples)
 
 
 @contextlib.contextmanager
-def _native_system_track(folder: Path, start: float, exe: Path):
+def _native_system_track(folder: Path, start: float, exe: Path, seconds: int = LIMIT):
     """System audio from ScreenCaptureKit through mac_capture, without a loopback device."""
     proc = subprocess.Popen([str(exe), "audio"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, bufsize=0)
@@ -653,8 +653,8 @@ def _native_system_track(folder: Path, start: float, exe: Path):
             data, pending = pending + data, b""
             if len(data) % 2:
                 data, pending = data[:-1], data[-1:]
-            if file.tell() + len(data) <= RATE * 2 * (LIMIT + 1):
-                _write_at_time(file, data, start)
+            if file.tell() + len(data) <= RATE * 2 * (seconds + 1):
+                _write_at_time(file, data, start, seconds)
 
     with (folder / "System.pcm").open("wb") as file:
         reader = threading.Thread(target=pump, args=(file,), name="mac-system-audio", daemon=True)
@@ -670,7 +670,7 @@ def system_track(folder: Path, start: float, seconds: int = LIMIT):
     """Capture system audio as 16 kHz mono s16le PCM into System.pcm."""
     plat = _platform()
     if plat == "macos" and (native := mac_capture.binary()):
-        with _native_system_track(folder, start, native):
+        with _native_system_track(folder, start, native, seconds):
             yield
         return
     if plat == "macos":
