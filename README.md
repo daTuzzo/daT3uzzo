@@ -112,7 +112,7 @@ Press Stop instead of Send to review the timeline first. It can contain wording 
 
 Recording continues across five-minute boundaries. The helper keeps one capture open and splits the video into 4½-minute clips. The browser can split earlier to stay under the file size limit. Stop adds the clips in order. Recording ends when the draft reaches T3's attachment limit. Switching drafts or clicking the cross discards the video. The helper removes temporary files when the session ends. T3 can store or upload staged attachments to the selected environment.
 
-The recorder uses Windows Graphics Capture through [FFmpeg](https://ffmpeg.org/ffmpeg-filters.html#gfxcapture) and the existing audio library. It leaves SnapShot and its shortcut alone. T3 includes local frame inspection guidance with the attached clip. A provider needs file and image access to follow it.
+The recorder uses Windows Graphics Capture through [FFmpeg](https://ffmpeg.org/ffmpeg-filters.html#gfxcapture) and the existing audio library. It leaves SnapShot and its shortcut alone. T3 includes local frame inspection guidance with the attached clip. On every platform it asks the agent to burn each sampled frame's clip time into the image, with FFmpeg's `drawtext` or, where FFmpeg lacks it (for example Homebrew's build on macOS), another local tool such as Python Pillow. A provider needs file and image access to follow it.
 
 To test the recorder, choose a display with no private content or a test window where supported. Start with both audio inputs off. Stop and check the clip in the draft, then discard it. Test dictation and playback separately if you want to send audio to the configured transcription service.
 
