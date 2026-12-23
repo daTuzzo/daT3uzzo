@@ -192,13 +192,13 @@ class Recorder(unittest.IsolatedAsyncioTestCase):
                                                        "window-6-78": {"app": "Notes", "icon": None}})
 
     def test_window_frames_reach_ffmpeg_as_raw_video(self):
-        args = recorder.capture_args("scwindow=5", Path("/tmp/screen.ts"), (952, 716))
+        args = recorder.capture_args("scwindow=5", Path("/tmp/screen.ts"), size=(952, 716))
         self.assertEqual(args[:10], ["-f", "rawvideo", "-pix_fmt", "bgra", "-video_size", "952x716",
                                      "-framerate", "12", "-i", "pipe:0"])
         self.assertEqual(args[-1], "/tmp/screen.ts")
         for source, size in (("scwindow=5", None), ("scwindow=x", (2, 2))):
             with self.assertRaises(recorder.CaptureError):
-                recorder.capture_args(source, Path("/tmp/screen.ts"), size)
+                recorder.capture_args(source, Path("/tmp/screen.ts"), size=size)
 
     async def test_recording_a_window_pipes_the_helper_into_ffmpeg(self):
         self.native("assert args == ['video', '5']\n"

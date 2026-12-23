@@ -534,7 +534,7 @@ def _encode_args(path: Path, parts: int = 0) -> list[str]:
                     "-flush_packets", "1", "-f", "mpegts", str(path)]
 
 
-def capture_args(source: str, path: Path, parts: int = 0, size: tuple[int, int] | None = None) -> list[str]:
+def capture_args(source: str, path: Path, parts: int = 0, *, size: tuple[int, int] | None = None) -> list[str]:
     if source.startswith(("hwnd=", "hmonitor=")):
         graph = (f"gfxcapture={source}:max_framerate=12:resize_mode=scale_aspect:display_border=1,"
                  f"hwdownload,format=bgra,{_SCALE_VF}")
@@ -948,7 +948,7 @@ async def record(ws, folder: Path, choice: str, mic: bool, system: bool, system_
     try:
         if source.startswith("scwindow="):
             feed, size = await _window_feed(folder, source)
-        args = capture_args(source, output, parts, size)
+        args = capture_args(source, output, parts, size=size)
         process = await (run_ffmpeg(exe, args, stdin=feed.stdout) if feed else run_ffmpeg(exe, args))
     except BaseException:
         _stop_feed(feed)
