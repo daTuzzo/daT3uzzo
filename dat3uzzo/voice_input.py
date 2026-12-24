@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import logging
 import os
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +16,7 @@ from . import config, ui, voice_alignment, voice_context, voice_speakers, voice_
 
 _decoder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dictation")
 _training = asyncio.Lock()
+log = logging.getLogger("dat3uzzo")
 active_captures = 0
 
 
@@ -166,6 +168,10 @@ async def handler(ws, token):
                             speakers = await asyncio.get_running_loop().run_in_executor(
                                 voice_speakers.executor, voice_speakers.report, data.get("raw"), scanner,
                                 "desktop", timings)
+                            fit = (speakers or {}).pop("fit", "")
+                            log.info("desktop speakers: %.0f s of audio, %s, closest saved voices %s", length / 32000,
+                                     " ".join(f"{v['voice']}={v['percent']}%" for v in (speakers or {}).get("voices", []))
+                                     or "none", fit or "none")
                         except Exception:
                             speakers = None
                         await ws.send(json.dumps({"speakers": speakers}))

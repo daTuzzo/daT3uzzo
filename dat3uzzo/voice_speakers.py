@@ -229,11 +229,10 @@ def _score(voice, vector):
     return max((float(p @ vector) for p in _prints(voice)), default=-1.0)
 
 
-def segment(E, voices=()):
-    """Label each window. Voices saved earlier can claim shorter turns than an unknown voice."""
+def _groups(E):
+    """People found in the take itself, without saved voices."""
     import numpy as np
-    groups = [np.arange(len(E))]
-    done = []
+    groups, done = [np.arange(len(E))], []
     while groups and len(groups) + len(done) < 4:
         group = groups.pop(0)
         labels = _split(E[group])
@@ -241,17 +240,44 @@ def segment(E, voices=()):
             done.append(group)
         else:
             groups += [group[labels == 0], group[labels == 1]]
-    centers = [_unit(E[g].mean(0)) for g in done + groups]
-    for voice in voices:
-        prints = _prints(voice)
-        if not prints or max(float(p @ c) for p in prints for c in centers) >= MATCH:
-            continue
-        own = (E @ np.stack(prints).T).max(1)
-        other = (E @ np.stack(centers).T).max(1)
-        strong = (own >= MATCH) & (own > other + 0.15)
-        if (strong[1:] & strong[:-1]).any():
-            centers.append(_unit(E[strong].mean(0)))
-    return _decode(E @ np.stack(centers).T) if len(centers) > 1 else np.zeros(len(E), int)
+    return np.stack([_unit(E[g].mean(0)) for g in done + groups])
+
+
+def segment(E, voices=()):
+    """Label each window. Voices saved earlier can claim shorter turns than an unknown voice."""
+    import numpy as np
+    centers = _groups(E)
+    alone = _decode(E @ centers.T) if len(centers) > 1 else np.zeros(len(E), int)
+    prints = [np.stack(p) for p in map(_prints, voices) if p]
+    if not prints:
+        return alone
+    # Every saved voice competes for every window. The average of a group that mixes two people
+    # resembles both, so it cannot show which saved voices are present.
+    fresh = [c for c in centers if max(float((p @ c).max()) for p in prints) < NEW]
+    score = np.stack([(E @ p.T).max(1) for p in prints] + [E @ c for c in fresh], 1)
+    states = list(range(score.shape[1]))
+    while len(states) > 1:
+        labels = _decode(score[:, states])
+        weak = []
+        for n, state in enumerate(states):
+            own = labels == n
+            rest = np.delete(score[:, states], n, 1).max(1)
+            lead = float((score[own, state] - rest[own]).mean()) if own.any() else -1.0
+            if lead < 0.12 or not (own[1:] & own[:-1]).any():
+                weak.append((lead, n))
+        if not weak:
+            break
+        states.pop(min(weak)[1])
+    if len(states) == 1:
+        return alone
+    # Compare again inside the take, where everyone shares one microphone and room.
+    for _ in range(3):
+        centers = np.stack([_unit(E[labels == n].mean(0)) for n in range(len(states))])
+        update = _decode(E @ centers.T)
+        if len(set(update.tolist())) < len(states):
+            break
+        labels = update
+    return labels
 
 
 def _turns(scan, labels):
@@ -285,12 +311,14 @@ def identify(scan, kind, learn=True):
         data = _read()
         saved = data["voices"]
         labels = segment(E, saved)
-        found, taken = {}, set()
+        found, taken, fit = {}, set(), []
         for label in sorted(set(labels.tolist()), key=lambda k: -seconds[labels == k].sum()):
             own = labels == label
             center, spoken = _unit(E[own].mean(0)), float(seconds[own].sum())
             scores = sorted(((_score(v, center), n) for n, v in enumerate(saved)), reverse=True)
             best, index = scores[0] if scores else (-1.0, None)
+            second = scores[1][0] if len(scores) > 1 else -1.0
+            fit.append(" ".join(f"{saved[n]['id']}:{s:.2f}" for s, n in scores[:3]) or "-")
             voice = None
             if best >= MATCH:
                 voice = saved[index]
@@ -299,7 +327,9 @@ def identify(scan, kind, learn=True):
                 data["next"] += 1
                 saved.append(voice)
             if voice is not None and learn:
-                if own.sum() >= MIN_WINDOWS and (best >= 0.55 or not voice["prints"]):
+                # A part that also resembles somebody else may still mix two people. Do not learn from it.
+                clear = best >= (0.55 if voice["seconds"] >= 30 else MATCH) and best - second >= 0.25
+                if own.sum() >= MIN_WINDOWS and (clear or not voice["prints"]):
                     # Desktop and phone microphones differ, so each keeps its own running average.
                     old = voice["prints"].get(kind)
                     weight = min(voice["seconds"], 300.0) if old else 0.0
@@ -340,7 +370,7 @@ def identify(scan, kind, learn=True):
                            **({"usual": True} if voice is not None and voice is usual else {})})
     for v in voices:
         v["percent"] = round(100 * v.pop("share"))
-    return {"voices": voices, "turns": turns}
+    return {"voices": voices, "turns": turns, "fit": " | ".join(fit)}
 
 
 # --- turns to words ---------------------------------------------------------------------------
@@ -421,7 +451,7 @@ def report(raw, scan, kind, timings=None, recognize=None, learn=True):
     if not take:
         return None
     turns = take["turns"]
-    result = {"voices": take["voices"]}
+    result = {"voices": take["voices"], "fit": take["fit"]}
     if len(turns) > 1:
         result["changes"] = len(turns) - 1
 

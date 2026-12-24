@@ -66,6 +66,34 @@ class Speakers(unittest.TestCase):
         # Two windows are too short for a stranger but enough for a voice heard before.
         self.assertEqual(self.who(vs.identify(scan((ANNA, 9), (BEN, 2), (ANNA, 9), seed=6), "desktop")), ["A", "B", "A"])
 
+    def test_a_similar_saved_voice_is_not_hidden_by_the_average_of_the_take(self):
+        across = BEN - ANNA * float(BEN @ ANNA)
+        brother = ANNA * .5 + across / np.linalg.norm(across) * (1 - .5 ** 2) ** .5
+        both = [{"id": "A", "prints": {"desktop": ANNA.tolist()}}, {"id": "B", "prints": {"phone": brother.tolist()}}]
+        found = 0
+        for seed in range(20):
+            E = np.stack([w[2] for w in scan((ANNA, 14), (brother, 6), (ANNA, 9), seed=seed, noise=.13).windows])
+            # The take as a whole resembles both people closely enough to match either of them.
+            mean = E.mean(0) / np.linalg.norm(E.mean(0))
+            self.assertGreater(float(mean @ brother), vs.MATCH)
+            labels = vs.segment(E, both)
+            turns = [int(labels[0])] + [int(b) for a, b in zip(labels, labels[1:]) if a != b]
+            found += len(turns) == 3 and turns[0] == turns[2]
+            alone = np.stack([w[2] for w in scan((ANNA, 25), seed=seed, noise=.13).windows])
+            self.assertEqual(len(set(vs.segment(alone, both).tolist())), 1)
+        self.assertGreaterEqual(found, 19)
+
+    def test_a_take_that_resembles_two_people_teaches_neither(self):
+        vs.identify(scan((ANNA, 20)), "desktop")
+        vs.identify(scan((BEN, 20)), "desktop")
+        before = [v["prints"] for v in vs._read()["voices"]]
+        blend = ANNA * .75 + BEN * .6
+        blend /= np.linalg.norm(blend)
+        take = vs.identify(scan((blend, 12), noise=.001), "phone")
+        self.assertEqual(self.who(take), ["A"])
+        self.assertEqual([v["prints"] for v in vs._read()["voices"]], before)
+        self.assertRegex(take["fit"], r"^A:0\.\d\d B:0\.\d\d$")
+
     def test_a_short_sound_is_reported_but_not_saved_as_a_person(self):
         vs.identify(scan((ANNA, 20)), "desktop")
         take = scan((ANNA, 12), (NOISE, 4), (ANNA, 6))
