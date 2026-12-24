@@ -109,7 +109,7 @@ function phoneProfile(align) {
       if (who) who.ready = voices(text).then(value => {
         who.value = value;
         // Another person's take, or a shared one, must not move the usual speaker's baseline.
-        const other = value && (value.voices.length > 1 || (value.voices[0].voice !== "?" && !value.voices[0].usual));
+        const other = value && (value.voices.length > 1 || !value.voices[0].usual);
         const index = other ? rows.indexOf(result.sample) : -1;
         if (index >= 0) rows.splice(index, 1);
       }).catch(() => {});

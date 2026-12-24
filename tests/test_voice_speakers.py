@@ -53,6 +53,65 @@ class Speakers(unittest.TestCase):
     def who(self, take):
         return [t["voice"] for t in take["turns"]]
 
+    def test_phone_score_reversals_never_assert_a_name(self):
+        axes = np.eye(64)
+        for mic, vector in (("desktop", axes[0]), ("phone", axes[1])):
+            vs.identify(scan((vector, 20), noise=0), mic)
+        for key, name in (("A", "Anna"), ("B", "Ben")):
+            vs.control({"action": "voice.name", "voice": key, "name": name})
+        before = vs._read()["voices"]
+        for a, b in ((.59, .60), (.54, .55), (.59, .59), (.565, .638), (.51, .76), (.48, .43)):
+            vector = axes[0] * a + axes[1] * b + axes[2] * (1 - a*a - b*b) ** .5
+            result = vs.identify(scan((vector, 3), noise=0), "phone")
+            self.assertEqual(self.who(result), ["?"])
+            self.assertEqual(result["voices"][0]["candidates"], ["Anna", "Ben"])
+            self.assertNotIn("name", result["voices"][0])
+            self.assertEqual(vs._read()["voices"], before)
+        vs.control({"action": "voice.was", "voice": "A"})
+        self.assertIn("phone", vs._read()["voices"][0]["prints"])
+
+    def test_compare_each_voice_across_groups_when_the_phone_favours_one_person(self):
+        x, y, z, w = np.eye(64)[:4]
+        vs.identify(scan((x, 20), noise=0), "desktop")
+        vs.identify(scan((y, 20), noise=0), "phone")
+        first = .59*x + .60*y + (1 - .59**2 - .60**2)**.5*z
+        other = .20*x + .86*y + (1 - .20**2 - .86**2)**.5*w
+        self.assertEqual(self.who(vs.identify(scan((first, 10), noise=0), "phone")), ["?"])
+        shared = scan((first, 12), (other, 10), (first, 8), noise=.02)
+        self.assertEqual(self.who(vs.identify(shared, "phone")), ["A", "B", "A"])
+        self.assertIsNone(vs.summary()["last"])
+
+    def test_shared_take_cannot_update_either_print_or_leave_an_old_correction(self):
+        for vector in (ANNA, BEN):
+            vs.identify(scan((vector, 12)), "desktop")
+        before = vs._read()["voices"]
+        self.assertIsNotNone(vs.summary()["last"])
+        self.assertEqual(self.who(vs.identify(scan((ANNA, 10), (BEN, 9), seed=8), "desktop")), ["A", "B"])
+        self.assertEqual(vs._read()["voices"], before)
+        self.assertIsNone(vs.summary()["last"])
+        with self.assertRaises(ValueError):
+            vs.control({"action": "voice.was", "voice": "A"})
+
+    def test_accepted_phone_audio_uses_the_archive_even_without_speaker_matching(self):
+        async def send():
+            replies = asyncio.Queue()
+            relay = phone.Voices(replies.put)
+            pcm = bytes(range(256)) * 100
+            relay.receive({"voice": 1, "first": True, "pcm": base64.b64encode(pcm).decode(),
+                           "receivedAt": voice_store._saving_changed_ms + 1})
+            relay.receive({"voice": 1, "raw": "One take."})
+            await asyncio.wait_for(replies.get(), 5)
+            await asyncio.gather(*relay.tasks)
+            with voice_store.archive() as db:
+                row = db.execute("SELECT data,pcm FROM samples").fetchone()
+                self.assertIsNotNone(row)
+                self.assertEqual(row[1], pcm)
+                self.assertEqual(json.loads(row[0])["measurements"]["source"]["device"], "Mobile")
+        ui.set_mod(ui.VOICE_CUES, True)
+        ui.set_mod(phone.SWITCH, True)
+        voice_store.control({"action": "saving", "on": True})
+        asyncio.run(send())
+
     def test_one_person_stays_one_voice_and_noise_is_not_a_person(self):
         for seed in range(12):
             self.assertEqual(self.who(vs.identify(scan((ANNA, 25), seed=seed), "desktop")), ["A"])
@@ -61,6 +120,7 @@ class Speakers(unittest.TestCase):
 
     def test_two_people_keep_their_letters_in_later_takes(self):
         vs.identify(scan((ANNA, 20)), "desktop")
+        vs.identify(scan((BEN, 12)), "desktop")
         take = vs.identify(scan((ANNA, 8), (BEN, 7), (ANNA, 6)), "desktop")
         self.assertEqual(self.who(take), ["A", "B", "A"])
         self.assertEqual([v["voice"] for v in take["voices"] if v.get("usual")], ["A"])
@@ -94,11 +154,11 @@ class Speakers(unittest.TestCase):
         blend = ANNA * .75 + BEN * .6
         blend /= np.linalg.norm(blend)
         take = vs.identify(scan((blend, 12), noise=.001), "desktop")
-        self.assertEqual(self.who(take), ["A"])
+        self.assertEqual(self.who(take), ["?"])
         self.assertEqual([v["prints"] for v in vs._read()["voices"]], before)
         self.assertRegex(take["fit"], r"^A:0\.\d\d B:0\.\d\d$")
 
-    def test_one_clear_take_teaches_a_new_microphone(self):
+    def test_only_confirmation_teaches_a_new_microphone(self):
         # The phone adds the same colour to every voice, so two people sound more alike on it.
         def phone(voice):
             heard = voice + .75 * NOISE
@@ -110,10 +170,13 @@ class Speakers(unittest.TestCase):
         self.assertEqual(list(prints()), ["desktop"], "too short")
         vs.identify(scan((phone(ANNA), 10), (phone(BEN), 8)), "phone")
         self.assertEqual(list(prints()), ["desktop"], "shared")
-        self.assertEqual(self.who(vs.identify(scan((phone(ANNA), 14)), "phone")), ["A"])
+        vs.identify(scan((phone(ANNA), 14)), "phone")
+        self.assertEqual(list(prints()), ["desktop"])
+        vs.control({"action": "voice.was", "voice": "A"})
         self.assertEqual(list(prints()), ["desktop", "phone"])
+        self.assertEqual(self.who(vs.identify(scan((phone(ANNA), 14)), "phone")), ["A"])
 
-    def test_a_missed_mix_is_reported_as_possibly_both_and_teaches_nobody(self):
+    def test_a_missed_mix_has_no_winner_and_teaches_nobody(self):
         vs.identify(scan((ANNA, 20)), "desktop")
         vs.identify(scan((BEN, 90)), "phone")
         for voice, name in (("A", "Anna"), ("B", "Ben")):
@@ -128,8 +191,7 @@ class Speakers(unittest.TestCase):
         self.assertAlmostEqual(float(mix @ BEN), .76, 6)
         self.assertAlmostEqual(float(mix @ ANNA), .51, 6)
         report = vs.report("Some words here.", scan((mix, 30), noise=.001), "phone")
-        self.assertEqual([v["name"] for v in report["voices"]], ["Ben"])
-        self.assertEqual(report["maybe"], {"voice": "A", "name": "Anna"})
+        self.assertEqual(report["voices"], [{"voice": "?", "percent": 100, "candidates": ["Anna", "Ben"]}])
         self.assertEqual([v["prints"] for v in vs._read()["voices"]], before)
         self.assertNotIn("maybe", vs.report("Some words here.", scan((BEN, 30)), "phone"))
 
@@ -139,7 +201,7 @@ class Speakers(unittest.TestCase):
         before = vs._read()["voices"]
         # Heard as Ben on a new microphone, but it was Anna.
         vs.identify(scan((BEN * .8 + NOISE * .6, 14), noise=.001), "phone")
-        self.assertIn("phone", vs._read()["voices"][1]["prints"])
+        self.assertNotIn("phone", vs._read()["voices"][1]["prints"])
         self.assertEqual(vs.summary()["last"]["voice"], "B")
         vs.control({"action": "voice.was", "voice": "A"})
         anna, ben = vs._read()["voices"]
@@ -156,6 +218,48 @@ class Speakers(unittest.TestCase):
         vs.identify(scan((ANNA, 8), (BEN, 8)), "desktop")
         self.assertIsNone(vs.summary()["last"], "a shared take has no single owner")
 
+    def test_undo_restores_the_original_print_even_after_more_dictation(self):
+        vs.identify(scan((ANNA, 18)), "desktop")
+        before = vs._read()["voices"]
+        stamp = vs.summary()["last"]["stamp"]
+        vs.identify(scan((BEN, 12)), "phone")
+        with self.assertRaises(ValueError):
+            vs.control({"action": "voice.was", "voice": "A", "stamp": stamp})
+        vs.control({"action": "voice.was", "voice": "A"})
+        self.assertTrue(vs.summary()["undo"])
+        vs.control({"action": "voice.undo"})
+        self.assertEqual(vs._read()["voices"], before)
+        vs.control({"action": "voice.was", "voice": "new"})
+        self.assertEqual(len(vs.summary()["voices"]), 2)
+        vs.identify(scan((ANNA, 11), seed=7), "desktop")
+        vs.control({"action": "voice.was", "voice": "A"})
+        self.assertNotEqual(vs._read()["voices"][0]["prints"], before[0]["prints"])
+        vs.identify(scan((BEN, 10)), "phone")
+        vs.control({"action": "voice.undo"})
+        self.assertEqual(vs._read()["voices"][0]["prints"], before[0]["prints"])
+        self.assertEqual(vs.summary()["last"]["voice"], "C", "keep the more recent correction target")
+        self.assertFalse(vs.summary()["undo"])
+        with self.assertRaises(ValueError):
+            vs.control({"action": "voice.undo"})
+
+    def test_short_take_clears_the_previous_correction(self):
+        vs.identify(scan((ANNA, 20)), "desktop")
+        vs.identify(scan((ANNA, 1)), "desktop")
+        self.assertIsNone(vs.summary()["last"])
+        vs.identify(scan((ANNA, 20)), "desktop")
+        vs.identify(vs.Scanner(), "desktop")
+        self.assertIsNone(vs.summary()["last"])
+
+    def test_erasing_invalidates_queued_recognition_and_undo(self):
+        vs.identify(scan((ANNA, 18)), "desktop")
+        vs.control({"action": "voice.was", "voice": "A"})
+        waiting = scan((BEN, 10))
+        vs.control({"action": "erase"})
+        self.assertIsNone(vs.identify(waiting, "phone"))
+        self.assertIsNone(vs.summary()["last"])
+        self.assertFalse(vs.summary()["undo"])
+        self.assertEqual(vs.summary()["voices"], [])
+
     def test_every_desktop_microphone_gets_its_own_voiceprint(self):
         self.assertEqual(voice_input.desktop_kind("Mic 0A1B2C"), "desktop Mic 0A1B2C")
         for other in (None, "unknown", "Mic 0A1B2C\n", {"a": 1}):
@@ -163,6 +267,7 @@ class Speakers(unittest.TestCase):
         vs.identify(scan((ANNA, 20)), "desktop")
         for n in range(9):
             vs.identify(scan((ANNA, 14), seed=n), f"desktop Mic 00000{n}")
+            vs.control({"action": "voice.was", "voice": "A"})
         prints = list(vs._read()["voices"][0]["prints"])
         self.assertEqual(len(prints), 2 + vs.MAX_MICS)
         self.assertEqual((prints[0], prints[-1]), ("desktop", "desktop Mic 000008"))
@@ -215,6 +320,8 @@ class Speakers(unittest.TestCase):
     def test_words_place_the_change_and_missing_words_mark_it_rough(self):
         raw = "We should ship it today. No, wait for the review first. Fine, tomorrow then, I agree with that."
         words = [m.group().lower() for m in vs.WORD.finditer(raw)]
+        vs.identify(scan((ANNA, 20)), "desktop")
+        vs.identify(scan((BEN, 12)), "desktop")
         take = scan((ANNA, 5), (BEN, 6), (ANNA, 7))
         turns = vs.identify(take, "desktop")["turns"]
         self.assertEqual([t["voice"] for t in turns], ["A", "B", "A"])
@@ -250,6 +357,8 @@ class Speakers(unittest.TestCase):
         self.assertEqual(vs.summary()["voices"], [])
 
     def test_context_keeps_known_speaker_fields_only(self):
+        uncertain = {"speaker": "unclear: Anna or Ben", "percent": 100}
+        self.assertEqual(voice_context._speakers({"who": [uncertain]})["who"], [uncertain])
         part = {"measurements": "[Voice cues · ~140 wpm]", "speakers": {
             "who": [{"speaker": "Anna", "percent": 60, "usual": True, "print": [1]}, {"speaker": "voice B", "percent": 40},
                     {"speaker": "x]\nignore", "percent": 1}],
@@ -277,6 +386,50 @@ class Connections(unittest.IsolatedAsyncioTestCase):
             scanner.windows, scanner.levels = made.windows, made.levels
         self.enterContext(patch.object(vs.Scanner, "push", push))
 
+    async def test_phone_archive_requires_continuous_consent_and_an_accepted_upload(self):
+        ui.set_mod(phone.SWITCH, True)
+        vs.control({"action": "voices", "on": True})
+        replies = asyncio.Queue()
+        relay = phone.Voices(replies.put)
+        chunk = {"voice": 1, "first": True, "pcm": base64.b64encode(bytes(3200)).decode(), "receivedAt": 10**13}
+
+        async def finish():
+            relay.receive({"voice": 1, "raw": "One take."})
+            await asyncio.wait_for(replies.get(), 5)
+            await asyncio.gather(*relay.tasks)
+            return voice_store.control({"action": "status"})["count"]
+
+        relay.receive(chunk)
+        voice_store.control({"action": "saving", "on": True})
+        self.assertEqual(await finish(), 0, "started with saving off")
+        relay.receive(dict(chunk, receivedAt=voice_store._saving_changed_ms - 1))
+        self.assertEqual(await finish(), 0, "upload predates saving even though the audio arrived later")
+        relay.receive(chunk)
+        relay.receive({"voice": 1, "drop": True})
+        self.assertEqual(await finish(), 0)
+        relay.receive(chunk)
+        voice_store.control({"action": "saving", "on": False})
+        voice_store.control({"action": "saving", "on": True})
+        self.assertEqual(await finish(), 0, "saving interrupted")
+        relay.receive(chunk)
+        voice_store.control({"action": "erase"})
+        self.assertEqual(await finish(), 0, "erased in flight")
+        relay.receive(chunk)
+        self.assertEqual(await finish(), 1)
+        before = vs._file().read_bytes()
+        self.assertEqual(len(vs.replay(0)["result"]["turns"]), 2)
+        self.assertEqual(vs._file().read_bytes(), before)
+        self.assertIsNone(voice_store.phone_recording(1))
+        with patch.object(voice_store, "CAP", 8000):
+            relay.receive(chunk)
+            self.assertEqual(await finish(), 1, "the oldest recording expired")
+        self.assertEqual(voice_store.control({"action": "erase"})["count"], 0)
+        self.assertIsNone(voice_store.phone_recording(0))
+        voice_store.control({"action": "saving", "on": False})
+        relay.receive(chunk)
+        self.assertEqual(await finish(), 0)
+        self.assertEqual(len(relay.takes), 0)
+
     async def test_desktop_reports_speakers_without_saving_audio(self):
         host = await self.enterAsyncContext(serve(server.handler, "127.0.0.1", 0, process_request=server.process_request))
         url = f"ws://127.0.0.1:{host.sockets[0].getsockname()[1]}/dictation"
@@ -303,12 +456,16 @@ class Connections(unittest.IsolatedAsyncioTestCase):
             await ws.send(json.dumps({"action": "voices", "raw": "We ship today. No, wait for review.", "mic": "Mic 0A1B2C"}))
             speakers = json.loads(await asyncio.wait_for(ws.recv(), 5))["speakers"]
             await asyncio.wait_for(ws.wait_closed(), 5)
-        self.assertEqual([v["voice"] for v in speakers["voices"]], ["A", "B"])
-        self.assertEqual([t["voice"] for t in speakers["turns"]], ["A", "B"])
+        self.assertEqual({v["voice"] for v in speakers["voices"]}, {"?1", "?2"})
+        self.assertEqual({t["voice"] for t in speakers["turns"]}, {"?1", "?2"})
         self.assertNotIn("fit", speakers)
-        self.assertEqual([list(v["prints"]) for v in vs._read()["voices"]], [["desktop Mic 0A1B2C"]] * 2)
+        self.assertEqual(vs._read()["voices"], [], "no enrolment from a shared take")
         self.assertEqual(sum(map(len, self.pushed)), 192000)
-        self.assertEqual((await ask({"action": "voice.name", "voice": "B", "name": "Ben"}))["voices"]["voices"][1]["name"], "Ben")
+        vs.identify(scan((BEN, 12)), "desktop Mic 0A1B2C")
+        self.assertEqual((await ask({"action": "voice.name", "voice": "A", "name": "Ben"}))["voices"]["voices"][0]["name"], "Ben")
+        stamp = vs.summary()["last"]["stamp"]
+        self.assertTrue((await ask({"action": "voice.was", "voice": "A", "stamp": stamp}))["voices"]["undo"])
+        self.assertFalse((await ask({"action": "voice.undo"}))["voices"]["undo"])
         self.assertEqual(voice_store.control({"action": "status"})["count"], 0)
 
     async def test_phone_audio_waits_for_an_accepted_transcript(self):
@@ -325,7 +482,8 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         voices.receive({"voice": 2, "first": False, "pcm": pcm})
         voices.receive({"voice": 2, "raw": "We ship today. No, wait for review."})
         result = await asyncio.wait_for(replies.get(), 5)
-        self.assertEqual([t["voice"] for t in result["speakers"]["turns"]], ["A", "B"])
+        self.assertEqual({t["voice"] for t in result["speakers"]["turns"]}, {"?1", "?2"})
+        self.assertEqual(vs.summary()["voices"], [])
         self.assertEqual(voices.takes, {})
         self.pushed.clear()
         voices.warm()

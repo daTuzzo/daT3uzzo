@@ -78,15 +78,19 @@
   let latest = null, latestSaved, lastNote = "";
   let status = "Ready for chat dictation";
 
-  async function publish(owner, text, note, source, estimates, segments) {
+  async function publish(owner, text, note, source, estimates, segments, who) {
     const bytes = new TextEncoder().encode(text.trim().replace(/\r\n?/g, "\n"));
     const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
     const digest = Array.from(hash, n => n.toString(16).padStart(2, "0")).join("");
     const thread = owner.includes(":") ? owner.slice(owner.indexOf(":") + 1) : null;
     const mixed = segments?.length && (segments.length > 1 || segments[0].range.end - segments[0].range.start !==
       text.trim().replace(/\r\n?/g, "\n").length);
-    await helper.control({ action: "context.put", digest, thread, note,
-      ...(mixed ? { segments } : { source, estimates }) });
+    if (who?.ready) await who.ready;
+    const measured = voiceMeasured({ note, estimates, who });
+    const latest = segments?.find(s => s.take === segments.length);
+    if (latest) Object.assign(latest, measured);
+    await helper.control({ action: "context.put", digest, thread, note: measured.measurements,
+      ...(mixed ? { segments } : { source, estimates, speakers: measured.speakers }) });
   }
 
   function voiceButtons() {
@@ -481,7 +485,7 @@
       const value = commitDraft.call(this, text, selection);
       lastNote = note ? note.slice(0, -1) + " · " + source.device + " · " + source.microphone + "]" : "";
       // The helper's fallback matches a sent message by its whole text. Only a chat draft is one.
-      if (accepted && note && helper && !target) publish(ownerKey, text, note, source, estimates, parts).catch(() => {});
+      if (accepted && note && helper && !target) publish(ownerKey, text, note, source, estimates, parts, who).catch(() => {});
       try {
         if (accepted && local) local.commit({
           raw, cleaned, measurements: result ? { ...result, source, limited } : null,
@@ -492,8 +496,7 @@
         !note ? "No reliable cues for the last dictation" :
         point ? "Last dictation measured" : "More speech needed for calibration";
       // Another person's take, or a shared one, must not move the usual speaker's baseline.
-      const shared = () => who?.value && (who.value.voices.length > 1 ||
-        (who.value.voices[0].voice !== "?" && !who.value.voices[0].usual));
+      const shared = () => who?.value && (who.value.voices.length > 1 || !who.value.voices[0].usual);
       if (point && shared()) {
         point = null;
         status = "More than the usual voice in the last dictation. Profile unchanged";
@@ -588,17 +591,21 @@
       button("Forget", () => update({ action: "voice.forget", voice: voice.id }), item);
       section.append(item);
     }
-    if (voices.last && voices.voices.length > 1) {
+    if (voices.undo) button("Undo last speaker lesson", () => update({ action: "voice.undo" }));
+    if (voices.last) {
       const said = voices.voices.find(v => v.id === voices.last.voice);
       const ask = document.createElement("div");
       ask.className = list.className;
       const text = document.createElement("span");
       text.className = classes.rowDesc;
-      text.textContent = "The " + voices.last.at + " recording had one speaker, heard as " +
-        (said ? said.name || "voice " + said.id : "an unclear voice") + ". It was:";
+      text.textContent = "Last recording at " + voices.last.at + ", " + voices.last.seconds + " s of speech. " +
+        (said ? "Heard as " + (said.name || "voice " + said.id) + ". " : "Speaker unclear. ") +
+        "If only one person spoke, select them to replace their voiceprint for this microphone.";
       ask.append(text);
+      const teach = voice => update({ action: "voice.was", voice, stamp: voices.last.stamp });
       for (const voice of voices.voices)
-        button(voice.name || "Voice " + voice.id, () => update({ action: "voice.was", voice: voice.id }), ask);
+        button(voice.name || "Voice " + voice.id, () => teach(voice.id), ask);
+      button("New voice", () => teach("new"), ask);
       section.append(ask);
     }
   }
@@ -619,6 +626,7 @@
         if (request.action === "label") status = request.label ? "Last dictation labelled" : "Label removed";
         if (request.action === "voices") status = archive.voices.on ? "Speakers on" : "Speakers off";
         if (request.action === "voice.was") status = "Voice corrected";
+        if (request.action === "voice.undo") status = "Speaker lesson undone";
         if (request.action === "erase") { lastNote = ""; status = "Archive erased"; }
         if (request.action === "train") {
           const check = archive.report;
@@ -696,7 +704,8 @@
         archive.count + (archive.count === 1 ? " recording, " : " recordings, ") + archive.tagged + " labelled, " +
         (archive.size / 1048576).toFixed(1) + " of 512 MiB. " +
         (archive.model && !archive.report ? "Trained classifier active. " : "") +
-        (archive.saving ? "Saves audio and dictated text before and after cleanup. Oldest recordings expire first." :
+        "Save recordings covers desktop and phone relay audio and dictated text on this computer. " +
+        (archive.saving ? "Desktop keeps both text versions. The relay saves accepted uploads, even before Send. Oldest recordings expire first." :
           "New recordings are not saved. Existing recordings stay here until erased.");
       const controls = document.createElement("div");
       controls.className = actions.className;
@@ -713,7 +722,7 @@
         if (archive.available) button(archive.timing ? "Disable word timing" : "Enable word timing", () =>
           update({ action: "timing", on: !archive.timing }), archive.timing, controls);
         if (archive.canTrain) button("Train on GPU", () => update({ action: "train" }), undefined, controls);
-        if (archive.count || archive.voices?.voices.length)
+        if (archive.count || archive.voices?.voices.length || archive.voices?.last)
           button("Erase archive", () => draw("archive"), undefined, controls);
         voiceList(section, classes, archive.voices, pending, update);
       }

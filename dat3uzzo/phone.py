@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 from importlib.util import find_spec
 
@@ -44,7 +45,7 @@ def _align(data):
 
 
 class Voices:
-    """Takes whose audio is still arriving from the relay. Audio stays in memory for one take."""
+    """Buffer eligible uploads until the relay accepts the transcript or drops the take."""
 
     def __init__(self, reply):
         self.reply, self.takes, self.tasks = reply, {}, set()
@@ -55,15 +56,23 @@ class Voices:
             self.takes.pop(key, None)
         elif "pcm" in data:
             if key not in self.takes:
-                if not data.get("first") or not ui.active(ui.VOICE_CUES) or not voice_speakers.active():
+                if not data.get("first") or not ui.active(ui.VOICE_CUES):
+                    return
+                generation = voice_store.phone_preferences(data.get("receivedAt"))[1]
+                scanner = voice_speakers.Scanner() if voice_speakers.active() else None
+                if scanner is None and generation is None:
                     return
                 while len(self.takes) >= 2:
                     self.takes.pop(next(iter(self.takes)))
-                self.takes[key] = (voice_speakers.Scanner(), bytearray())
-            scanner, pcm = self.takes[key]
+                self.takes[key] = (scanner, bytearray(), generation)
+            scanner, pcm, _ = self.takes[key]
             chunk = base64.b64decode(data["pcm"], validate=True)
+            if not chunk or len(chunk) % 2 or len(pcm) + len(chunk) > voice_store.MAX_PCM:
+                self.takes.pop(key)
+                return
             pcm.extend(chunk)
-            voice_speakers.executor.submit(scanner.push, chunk)
+            if scanner:
+                voice_speakers.executor.submit(scanner.push, chunk)
         elif "raw" in data:
             task = asyncio.create_task(self.finish(key, data["raw"], self.takes.pop(key, None)))
             self.tasks.add(task)
@@ -79,8 +88,10 @@ class Voices:
 
     async def finish(self, key, raw, take):
         speakers, started = None, time.monotonic()
-        if take:
+        if take and take[0] and ui.active(ui.VOICE_CUES):
             def work():
+                if not voice_speakers.active():
+                    return None
                 timed = voice_input.available() and voice_store.timing_enabled()
                 near = voice_speakers.recognizer(voice_input._model(), raw, take[1]) if timed else None
                 return voice_speakers.report(raw, take[0], "phone", recognize=near)
@@ -96,6 +107,14 @@ class Voices:
                 (speakers or {}).get("changes", 0), time.monotonic() - started)
         with contextlib.suppress(OSError, RuntimeError):
             await self.reply({"voice": key, "speakers": speakers})
+        # Send never waits for disk. store rechecks saving and generation in the write transaction.
+        if take and take[2] is not None and ui.active(ui.VOICE_CUES) and configured():
+            msg = {"id": uuid.uuid4().hex, "raw": raw, "cleaned": raw,
+                   "measurements": {"source": {"device": "Mobile", "microphone": "unknown"}}}
+            try:
+                await asyncio.to_thread(voice_store.store, take[2], msg, take[1], [])
+            except Exception:
+                logging.getLogger("dat3uzzo").warning("Could not archive phone recording")
 
 
 async def watch():

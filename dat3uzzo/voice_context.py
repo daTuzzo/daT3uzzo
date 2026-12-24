@@ -88,7 +88,8 @@ def _speakers(data):
         return None
 
     def label(value):
-        return isinstance(value, str) and re.fullmatch(r"[\w '’.-]{1,40}", value)
+        return isinstance(value, str) and re.fullmatch(
+            r"(?:[\w '’.-]{1,40}|unclear: [\w '’.-]{1,32} or [\w '’.-]{1,32})", value)
     who = [{"speaker": w["speaker"], "percent": w["percent"], **({"usual": True} if w.get("usual") is True else {})}
            for w in data["who"][:8] if isinstance(w, dict) and label(w.get("speaker"))
            and type(w.get("percent")) is int and 0 <= w["percent"] <= 100]

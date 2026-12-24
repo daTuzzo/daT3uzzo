@@ -148,7 +148,7 @@ function page(ownerKey = "draft", activeOwner = ownerKey, storageUnavailable = f
     assert.deepEqual(dependencies, original);
     return commits.at(-1);
   }
-  return { capture, finish, saved, commits, controller, session };
+  return { capture, finish, saved, commits, controller, session, settings: window.__T3_VOICE_CUES__.settings };
 }
 
 const p = page();
@@ -198,6 +198,7 @@ async function hiddenDelivery() {
       },
       addEventListener(name, fn) { this[name] = fn; },
       append(...nodes) { for (const n of nodes) { n.parentElement = this; this.children.push(n); } },
+      replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
       contains(t) { return this === t || this.children.some(c => c.contains(t)); },
       remove() { this.isConnected = false; this.parentElement.children.splice(this.parentElement.children.indexOf(this), 1); },
       focus() { focused = this; },
@@ -223,6 +224,7 @@ async function hiddenDelivery() {
   const flush = () => new Promise(resolve => setImmediate(resolve));
   let verify, finishAlignment, finishVoices;
   const actions = [];
+  const lessons = [];
   class Socket {
     readyState = 1;
     bufferedAmount = 0;
@@ -235,6 +237,13 @@ async function hiddenDelivery() {
       if (ArrayBuffer.isView(input)) return;
       if (input === "stop") return actions.push(input);
       const request = JSON.parse(input);
+      if (["status", "voice.was", "voice.undo"].includes(request.action)) {
+        lessons.push(request);
+        const undo = request.action === "voice.was";
+        const voices = { on: true, available: true, undo, voices: [{ id: "A", name: "Anna", takes: 1, minutes: 1 }],
+          last: undo ? null : { stamp: 42, seconds: 5, at: "12:00", voice: null } };
+        this.onmessage({ data: JSON.stringify({ saving: true, count: 1, tagged: 0, size: 32000, voices }) });
+      }
       if (request._tag === "Request") return request.payload;
       if (request.action === "capture") this.onmessage({ data: verify ?
         '{"saving":true,"timing":true,"available":true,"align":true,"voices":' + (verify === "voices") + "}" : '{"saving":false,"timing":false}' });
@@ -447,6 +456,21 @@ async function hiddenDelivery() {
   assert.deepEqual(take.speakers.turns.map(t => t.speaker), ["voice A", "voice B"]);
   assert.equal(JSON.parse([...draft.saved.entries()].find(([key]) => !key.endsWith(":inputs"))[1]).length, baseline,
     "a shared take leaves the usual voice's baseline alone");
+
+  const settingsPanel = element();
+  const nodes = el => [el, ...el.children.flatMap(nodes)];
+  const find = text => nodes(settingsPanel).find(n => n.textContent === text);
+  draft.settings(settingsPanel, {});
+  await flush();
+  assert.ok(nodes(settingsPanel).some(n => n.textContent?.includes("phone relay audio")));
+  assert.ok(find("New voice"));
+  click(find("Anna"));
+  await flush();
+  assert.deepEqual(lessons.at(-1), { action: "voice.was", voice: "A", stamp: 42 });
+  click(find("Undo last speaker lesson"));
+  await flush();
+  assert.deepEqual(lessons.at(-1), { action: "voice.undo" });
+  assert.ok(find("Anna"));
 }
 
 async function microphoneTakes() {

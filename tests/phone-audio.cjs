@@ -508,13 +508,14 @@ test("the relay sends each sample once, in order, and Send carries the speakers"
     const pieces = [...pcmPieces(body, 7001)];
     assert.ok(pieces.length > 2);
     assert.deepEqual(Buffer.concat(pieces), expected);
-    const voices = pipe.voices(pieces);
+    const voices = pipe.voices(pieces, 123456);
     const chat = phoneChat(() => true);
     const job = phoneProfile()(body, Buffer.from(JSON.stringify({ text })), () => false, Date.now(), voices.finish);
     chat.track("peer", job);
     const data = await job;
     const lines = output.read().toString().trim().split("\n").map(line => JSON.parse(line));
     assert.deepEqual(lines.map(l => l.first).slice(0, 2), [true, false]);
+    assert.equal(lines[0].receivedAt, 123456);
     assert.deepEqual(Buffer.concat(lines.slice(0, -1).map(l => Buffer.from(l.pcm, "base64"))), expected);
     assert.equal(lines.at(-1).raw, text);
     voices.drop();
