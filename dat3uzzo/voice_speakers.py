@@ -183,7 +183,9 @@ def _correct(data, key):
         raise ValueError("Unknown voice")
     prior = before if before and key == last["voice"] else copy.deepcopy(voice)
     data["undo"] = {"before": prior, "take": dict(last, voice=None, before=None)}
-    _enrol(voice, last["kind"], last["print"], last["seconds"])
+    # A short clip is too weak to stand alone, so it only pulls the old print halfway.
+    keep = 0.0 if last["seconds"] >= 8 else last["seconds"]
+    _enrol(voice, last["kind"], last["print"], last["seconds"], keep)
     voice.update(takes=prior["takes"] + 1, seconds=prior["seconds"] + last["seconds"])
     data["last"] = None
 
@@ -375,14 +377,25 @@ def _turns(scan, labels):
     return turns
 
 
-def _enrol(voice, kind, vector, spoken):
+def _enrol(voice, kind, vector, spoken, keep=0.0):
+    """Set a voiceprint. keep is the weight in seconds of the one already there."""
+    import numpy as np
     prints = voice["prints"]
-    prints[kind] = [round(float(x), 5) for x in vector]
+    mean = np.asarray(vector) * spoken + (np.asarray(prints[kind]) * keep if keep and kind in prints else 0)
+    prints[kind] = [round(float(x), 5) for x in _unit(mean)]
     heard = voice.setdefault("heard", {})
-    heard[kind] = round(spoken, 1)
+    heard[kind] = round(spoken + (keep if kind in prints else 0), 1)
     for extra in [k for k in prints if k not in ("desktop", "phone", kind)][:-MAX_MICS]:
         del prints[extra]
         heard.pop(extra, None)
+
+
+def _settles(voice, kind, scores, spoken):
+    """The first take makes a weak voiceprint. Let it grow to 45 s, only while nobody else saved
+    comes close. After that, or near another person, only a confirmation changes it."""
+    heard = voice.get("heard", {}).get(kind)
+    rival = scores[1][0] if len(scores) > 1 else -1
+    return heard is not None and heard < 45 and spoken >= MIN_SECONDS and scores[0][0] >= .60 and rival < NEW
 
 
 def _match(scores, saved, kind, count):
@@ -402,7 +415,8 @@ def _match(scores, saved, kind, count):
         # Even a solo voice projects onto a similar print. Only count the excess as a rival.
         a, b = (_prints(saved[n], kind)[0] for _, n in scores[:2])
         mixed = second - best * float(a @ b) >= .18
-    minimum = MATCH if len(scores) >= 2 else .70
+    # With one person saved there is no rival to compare, so a short take needs a closer match.
+    minimum = MATCH if len(scores) >= 2 or count >= MIN_WINDOWS else .60
     if count >= 2 and best >= minimum and best - second >= lead and not mixed:
         return saved[index], []
     candidates = [saved[n].get("name") or "voice " + saved[n]["id"]
@@ -470,6 +484,8 @@ def identify(scan, kind, learn=True):
                 if voice:
                     if not voice["prints"]:
                         _enrol(voice, kind, center, spoken)
+                    elif not novel and _settles(voice, kind, scores, spoken):
+                        _enrol(voice, kind, center, spoken, voice["heard"][kind])
                     voice["takes"] += 1
                     voice["seconds"] += spoken
                 data["last"] = {"kind": kind, "print": [round(float(x), 5) for x in center], "seconds": spoken,

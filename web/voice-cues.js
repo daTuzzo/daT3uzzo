@@ -600,7 +600,7 @@
       text.className = classes.rowDesc;
       text.textContent = "Last recording at " + voices.last.at + ", " + voices.last.seconds + " s of speech. " +
         (said ? "Heard as " + (said.name || "voice " + said.id) + ". " : "Speaker unclear. ") +
-        "If only one person spoke, select them to replace their voiceprint for this microphone.";
+        "If only one person spoke, select them to update their voiceprint for this microphone.";
       ask.append(text);
       const teach = voice => update({ action: "voice.was", voice, stamp: voices.last.stamp });
       for (const voice of voices.voices)

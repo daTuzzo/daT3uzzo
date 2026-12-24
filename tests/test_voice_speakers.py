@@ -302,6 +302,49 @@ class Speakers(unittest.TestCase):
         self.assertFalse(vs.model_path().exists())
         absent.assert_called()
 
+    def test_a_weak_first_voiceprint_settles_until_somebody_comes_close(self):
+        def saved():
+            return vs._read()["voices"][0]
+        across = NOISE - ANNA * float(NOISE @ ANNA)
+        off = ANNA * .66 + across / np.linalg.norm(across) * (1 - .66 ** 2) ** .5
+        vs.identify(scan((off, 5), noise=.001), "desktop")
+        first = saved()
+        self.assertLess(float(np.array(first["prints"]["desktop"]) @ ANNA), .7)
+        for seed in range(12):
+            self.assertEqual(self.who(vs.identify(scan((ANNA, 10), seed=seed), "desktop")), ["A"])
+        settled = saved()
+        self.assertGreater(float(np.array(settled["prints"]["desktop"]) @ ANNA), .9)
+        self.assertGreaterEqual(settled["heard"]["desktop"], 45)
+        vs.identify(scan((ANNA, 10), seed=30), "desktop")
+        self.assertEqual(saved()["prints"], settled["prints"], "settled prints need a confirmation")
+        # With another person close on the same microphone, even a new voiceprint stays as it is.
+        near = ANNA * .4 + (BEN - ANNA * float(BEN @ ANNA)) * .9
+        near /= np.linalg.norm(near)
+        store = vs._read()
+        store["voices"][0]["heard"]["desktop"] = 10
+        store["voices"].append({"id": "B", "name": None, "takes": 1, "seconds": 50.0,
+                                "prints": {"desktop": near.tolist()}, "heard": {"desktop": 50}})
+        vs._write(store)
+        self.assertEqual(self.who(vs.identify(scan((ANNA, 14)), "desktop")), ["A"])
+        self.assertEqual(saved()["prints"], settled["prints"])
+
+    def test_confirming_a_short_clip_does_not_throw_away_a_good_voiceprint(self):
+        vs.identify(scan((ANNA, 20)), "phone")
+        before = np.array(vs._read()["voices"][0]["prints"]["phone"])
+        vs.identify(scan((NOISE, 3), noise=.001), "phone")
+        vs.control({"action": "voice.was", "voice": "A"})
+        after = np.array(vs._read()["voices"][0]["prints"]["phone"])
+        self.assertGreater(float(after @ before), .6)
+        self.assertLess(float(after @ before), .9)
+        vs.control({"action": "voice.undo"})
+        np.testing.assert_allclose(vs._read()["voices"][0]["prints"]["phone"], before)
+        # A long clip replaces it, so a polluted voiceprint can be repaired in one step.
+        vs.identify(scan((NOISE, 16), noise=.001), "phone")
+        if len(vs._read()["voices"]) > 1:
+            self.assertEqual(vs.summary()["last"]["voice"], "B")
+        vs.control({"action": "voice.was", "voice": "A"})
+        self.assertGreater(float(np.array(vs._read()["voices"][0]["prints"]["phone"]) @ NOISE), .99)
+
     def test_a_short_sound_is_reported_but_not_saved_as_a_person(self):
         vs.identify(scan((ANNA, 20)), "desktop")
         take = scan((ANNA, 12), (NOISE, 4), (ANNA, 6))
