@@ -36,13 +36,14 @@ function voiceHelper() {
     const context = { timings: [] };
     const pending = [];
     let state, bytes = 0, stopped = false, committed = false, complete = false, submitted;
-    let resolve, aligned;
+    let resolve, aligned, heard;
     const saved = new Promise(done => { resolve = done; });
     function finish(ok) {
       if (complete) return;
       complete = true;
       pending.length = 0;
       aligned?.([]);
+      heard?.(null);
       resolve(ok);
       if (!ok && committed && state?.saving) report("Recording was not saved");
       socket.close();
@@ -60,7 +61,7 @@ function voiceHelper() {
       if ("saving" in msg) {
         state = msg;
         context.model = msg.model;
-        if (!msg.saving && !(msg.timing && msg.available)) return finish(false);
+        if (!msg.saving && !(msg.timing && msg.available) && !msg.voices) return finish(false);
         for (const data of pending.splice(0)) send(data);
         if (submitted) submit();
       } else if (msg.words) context.timings.push(...msg.words);
@@ -69,13 +70,18 @@ function voiceHelper() {
         aligned?.(msg.aligned);
         aligned = null;
       }
+      else if ("speakers" in msg) {
+        context.speakers = msg.speakers;
+        heard?.(msg.speakers);
+        heard = null;
+      }
       else if (msg.timingError) report("Word timing unavailable");
       else if ("saved" in msg) finish(msg.saved);
     }, () => finish(false));
 
     function submit() {
       if (!state.saving) {
-        if (!aligned) finish(false);
+        if (!aligned && !heard) finish(false);
         return;
       }
       send(JSON.stringify({ action: "commit", id, bytes, ...submitted }));
@@ -99,6 +105,13 @@ function voiceHelper() {
           context.aligned = [];
           const result = new Promise(done => { aligned = done; });
           send(JSON.stringify({ action: "align", raw, peaks }));
+          return result;
+        }
+      },
+      voices(raw) {
+        if (!complete && stopped && state?.voices && !heard && raw.length <= 60000) {
+          const result = new Promise(done => { heard = done; });
+          send(JSON.stringify({ action: "voices", raw }));
           return result;
         }
       },

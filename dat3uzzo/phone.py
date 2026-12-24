@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from importlib.util import find_spec
 
-from . import ui, voice_alignment, voice_context, voice_input, voice_store
+from . import ui, voice_alignment, voice_context, voice_input, voice_speakers, voice_store
 
 SWITCH = "phone-relay"
 PATH = "/api/voice/cloud/openai/transcribe"
@@ -43,6 +43,45 @@ def _align(data):
     return voice_alignment.align(data["raw"], windows, model=voice_input._model())
 
 
+class Voices:
+    """Takes whose audio is still arriving from the relay. Audio stays in memory for one take."""
+
+    def __init__(self, reply):
+        self.reply, self.takes, self.tasks = reply, {}, set()
+
+    def receive(self, data):
+        key = data["voice"]
+        if data.get("drop"):
+            self.takes.pop(key, None)
+        elif "pcm" in data:
+            if key not in self.takes:
+                if not data.get("first") or not ui.active(ui.VOICE_CUES) or not voice_speakers.active():
+                    return
+                while len(self.takes) >= 2:
+                    self.takes.pop(next(iter(self.takes)))
+                self.takes[key] = (voice_speakers.Scanner(), bytearray())
+            scanner, pcm = self.takes[key]
+            chunk = base64.b64decode(data["pcm"], validate=True)
+            pcm.extend(chunk)
+            voice_speakers.executor.submit(scanner.push, chunk)
+        elif "raw" in data:
+            task = asyncio.create_task(self.finish(key, data["raw"], self.takes.pop(key, None)))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+
+    async def finish(self, key, raw, take):
+        speakers = None
+        if take:
+            def work():
+                timed = voice_input.available() and voice_store.timing_enabled()
+                near = voice_speakers.recognizer(voice_input._model(), raw, take[1]) if timed else None
+                return voice_speakers.report(raw, take[0], "phone", recognize=near)
+            with contextlib.suppress(Exception):
+                speakers = await asyncio.get_running_loop().run_in_executor(voice_speakers.executor, work)
+        with contextlib.suppress(OSError, RuntimeError):
+            await self.reply({"voice": key, "speakers": speakers})
+
+
 async def watch():
     global pid
     while configured():
@@ -53,16 +92,23 @@ async def watch():
                 stderr=asyncio.subprocess.DEVNULL, limit=1024 * 1024,
                 creationflags=FLAGS | (subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0))
             pid = worker.pid
+
+            async def reply(message, worker=worker):
+                worker.stdin.write((json.dumps(message) + "\n").encode())
+                await worker.stdin.drain()
+            voices = Voices(reply)
             try:
                 async for line in worker.stdout:
                     data = json.loads(line)
-                    if "align" in data:
+                    if "voice" in data:
+                        voices.receive(data)
+                        del data, line
+                    elif "align" in data:
                         try:
                             words = await asyncio.get_running_loop().run_in_executor(voice_input._decoder, _align, data)
                         except Exception:
                             words = []
-                        worker.stdin.write((json.dumps({"align": data["align"], "words": words}) + "\n").encode())
-                        await worker.stdin.drain()
+                        await reply({"align": data["align"], "words": words})
                         del data, line, words
                     elif ui.active(ui.VOICE_CUES):
                         voice_context.put(data, from_relay=True)

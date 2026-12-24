@@ -2,7 +2,7 @@
 const http = require("node:http");
 const { readFileSync } = require("node:fs");
 const { createHash } = require("node:crypto");
-const { phoneProfile, MAX_BODY } = require("./phone-audio.cjs");
+const { phoneProfile, MAX_BODY, pcmPieces } = require("./phone-audio.cjs");
 const { peer, phoneChat, attachChat } = require("./phone-chat.cjs");
 const { MAX_BYTES } = require("./phone-preview.cjs");
 
@@ -60,6 +60,10 @@ function historyResponse(reply, res, chat, id, proof) {
   });
 }
 
+function profileKey(h, id) {
+  return (h.dpop && id) || createHash("sha256").update(h.authorization).digest("hex");
+}
+
 function relay(enabled, publish, upstream = 3773, align) {
   const profiles = new Map();
   const chat = phoneChat(enabled);
@@ -91,10 +95,18 @@ function relay(enabled, publish, upstream = 3773, align) {
       pending++;
       h["accept-encoding"] = "identity";
       audio = collect(req, MAX_BODY);
+      // Compare voices during transcription, only for a phone T3 accepted earlier.
+      req.once("end", () => { if (profiles.has(profileKey(h, peer(h)))) hear(audio()); });
+    }
+    let voices;
+    function hear(body) {
+      if (!voices && body && align?.voices && enabled()) voices = align.voices(pcmPieces(body));
+      return voices;
     }
     function release() {
       if (capture && !released) pending--;
       released = true;
+      voices?.drop();
     }
     function failure() {
       release();
@@ -117,12 +129,12 @@ function relay(enabled, publish, upstream = 3773, align) {
             const body = audio(), json = response();
             if (!body || !json || !enabled() || res.destroyed) return;
             const id = peer(h);
-            const key = (h.dpop && id) || createHash("sha256").update(h.authorization).digest("hex");
+            const key = profileKey(h, id);
             const observe = profiles.get(key) || phoneProfile(align);
             profiles.delete(key);
             profiles.set(key, observe);
             if (profiles.size > 8) profiles.delete(profiles.keys().next().value);
-            const job = observe(body, json, () => released, receivedAt);
+            const job = observe(body, json, () => released, receivedAt, hear(body)?.finish);
             chat.track(id, job);
             const data = await job;
             if (data && enabled()) {
@@ -155,16 +167,43 @@ function relay(enabled, publish, upstream = 3773, align) {
 
 // The relay already has private pipes to its parent. No additional listener or token.
 function phoneTiming(input, output) {
-  const waiting = new Map();
+  const waiting = new Map(), hearing = new Map();
   let sequence = 0;
   const lines = require("node:readline").createInterface({ input });
   lines.on("line", line => {
     try {
-      const { align, words } = JSON.parse(line);
-      waiting.get(align)?.(words);
+      const { align, words, voice, speakers } = JSON.parse(line);
+      if (voice) hearing.get(voice)?.(speakers);
+      else waiting.get(align)?.(words);
     } catch { /* optional timing */ }
   });
-  return (raw, windows) => new Promise(resolve => {
+  function voices(pieces) {
+    const voice = ++sequence;
+    let asked = false, dropped = false, first = true;
+    if (output.writableNeedDrain) return { finish: async () => null, drop() {} };
+    for (const pcm of pieces) {
+      output.write(JSON.stringify({ voice, first, pcm: pcm.toString("base64") }) + "\n");
+      first = false;
+    }
+    return {
+      finish: raw => new Promise(resolve => {
+        asked = true;
+        function finish(speakers) {
+          clearTimeout(timer);
+          hearing.delete(voice);
+          resolve(speakers ?? null);
+        }
+        const timer = setTimeout(finish, 60000).unref();
+        hearing.set(voice, finish);
+        output.write(JSON.stringify({ voice, raw }) + "\n");
+      }),
+      drop() {
+        if (!asked && !dropped) output.write(JSON.stringify({ voice, drop: true }) + "\n");
+        dropped = true;
+      },
+    };
+  }
+  return Object.assign((raw, windows) => new Promise(resolve => {
     if (waiting.size >= 2 || output.writableNeedDrain) return resolve([]);
     const align = ++sequence;
     function finish(words) {
@@ -175,7 +214,7 @@ function phoneTiming(input, output) {
     const timer = setTimeout(finish, 10000).unref();
     waiting.set(align, finish);
     output.write(JSON.stringify({ align, raw, windows }) + "\n");
-  });
+  }), { voices });
 }
 
 if (require.main === module) {

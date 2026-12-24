@@ -144,6 +144,14 @@ function phoneChat(enabled) {
     if (spans.length === 1 && Date.now() - newest > (spans[0].data.length < 16 ? 15000 : 120000)) return [];
     return spans;
   }
+  // A second voice changes who said what, so give a finished scan a moment before Send goes out.
+  async function heard(spans) {
+    const open = spans.map(s => s.data.who).filter(who => who?.ready && !("value" in who)).map(who => who.ready);
+    if (!open.length) return;
+    let timeout;
+    await Promise.race([Promise.all(open), new Promise(resolve => { timeout = setTimeout(resolve, 2500); })]);
+    clearTimeout(timeout);
+  }
   function consume(spans) {
     for (const { row } of spans) pending.splice(pending.indexOf(row), 1);
     stats.attached++;
@@ -164,6 +172,8 @@ function phoneChat(enabled) {
     if (!await settled(id)) return;
     const spans = match(id, text, source);
     if (!spans.length) return;
+    await heard(spans);
+    if (!enabled() || spans.some(({ row }) => !pending.includes(row))) return;
     const records = voiceRecords(text, spans);
     const frame = attachVoiceRecord(parsed, records);
     if (!frame) return;
@@ -183,6 +193,8 @@ function phoneChat(enabled) {
     for (const [question, text] of Object.entries(parsed.answers)) {
       const spans = match(id, text, source);
       if (!spans.length || spans.some(s => used.includes(s.row))) continue;
+      await heard(spans);
+      if (!enabled() || spans.some(({ row }) => !pending.includes(row))) continue;
       used.push(...spans.map(s => s.row));
       answers[question] = { text, records: voiceRecords(text, spans, "answer") };
       consume(spans);

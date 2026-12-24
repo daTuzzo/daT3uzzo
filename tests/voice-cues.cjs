@@ -221,7 +221,7 @@ async function hiddenDelivery() {
   body.children = rendered;
   const click = b => b.click({ preventDefault() {}, stopPropagation() {} });
   const flush = () => new Promise(resolve => setImmediate(resolve));
-  let verify, finishAlignment;
+  let verify, finishAlignment, finishVoices;
   const actions = [];
   class Socket {
     readyState = 1;
@@ -237,7 +237,7 @@ async function hiddenDelivery() {
       const request = JSON.parse(input);
       if (request._tag === "Request") return request.payload;
       if (request.action === "capture") this.onmessage({ data: verify ?
-        '{"saving":true,"timing":true,"available":true,"align":true}' : '{"saving":false,"timing":false}' });
+        '{"saving":true,"timing":true,"available":true,"align":true,"voices":' + (verify === "voices") + "}" : '{"saving":false,"timing":false}' });
       if (request.action === "align") {
         actions.push("align");
         const words = [{ word: "clean", start: 1.4, end: 2, conf: 1 },
@@ -246,6 +246,10 @@ async function hiddenDelivery() {
           this.onmessage({ data: JSON.stringify({ aligned: [{ i: request.peaks[0], words }] }) });
           this.onmessage({ data: '{"saved":true}' });
         };
+      }
+      if (request.action === "voices") {
+        actions.push("voices");
+        finishVoices = speakers => this.onmessage({ data: JSON.stringify({ speakers }) });
       }
       if (request.action === "commit") actions.push(request.cleaned);
       if (request.action === "context.put") {
@@ -424,6 +428,25 @@ async function hiddenDelivery() {
     payload: { type: "message.dispatch", threadId: "thread", messageId: "late", commandId: "late", text } }));
   assert.match(refined.context.records[0].payload.measurements, /on “clean” in “clean text”/);
   assert.doesNotMatch(refined.text, /emphasis/);
+
+  // Someone else shares the next take. The report arrives after the draft but before Send.
+  const baseline = JSON.parse([...draft.saved.entries()].find(([key]) => !key.endsWith(":inputs"))[1]).length;
+  verify = "voices";
+  const shared = draft.capture(undefined, {}, null, true);
+  await flush();
+  shared();
+  draft.finish(text, text.length, "Well, clean text.");
+  assert.equal(actions.at(-2), "voices");
+  finishVoices({ voices: [{ voice: "A", usual: true, percent: 70 }, { voice: "B", percent: 30 }],
+    turns: [{ voice: "A", starts: "Well" }, { voice: "B", starts: "clean text" }] });
+  await flush();
+  const both = rpc.send(JSON.stringify({ _tag: "Request", tag: "orchestration.dispatchCommand",
+    payload: { type: "message.dispatch", threadId: "thread", messageId: "both", commandId: "both", text } }));
+  const take = both.context.records[0].payload;
+  assert.match(take.measurements, /2 speakers: voice A 70%, voice B 30%/);
+  assert.deepEqual(take.speakers.turns.map(t => t.speaker), ["voice A", "voice B"]);
+  assert.equal(JSON.parse([...draft.saved.entries()].find(([key]) => !key.endsWith(":inputs"))[1]).length, baseline,
+    "a shared take leaves the usual voice's baseline alone");
 }
 
 async function microphoneTakes() {

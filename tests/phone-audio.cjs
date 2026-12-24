@@ -494,3 +494,42 @@ test("a phone answer gets its record in the answer, once, and a later message ca
   assert.equal(await chat.prepare("one", frame("after")), undefined);
   assert.equal(await chat.prepare("one", answer({ q1: text }, "other")), undefined);
 });
+
+test("the relay sends each sample once, in order, and Send carries the speakers", async () => {
+  const { phoneChat } = require("../dat3uzzo/phone-chat.cjs");
+  const { phoneTiming } = require("../dat3uzzo/phone-relay.cjs");
+  const { pcmPieces } = require("../dat3uzzo/phone-audio.cjs");
+  const { PassThrough } = require("node:stream");
+  const expected = Buffer.from(Int16Array.from(utterance(), n => Math.round(n * 32768)).buffer);
+  for (const float of [false, true]) {
+    const input = new PassThrough(), output = new PassThrough({ highWaterMark: 1 << 24 });
+    const pipe = phoneTiming(input, output);
+    const body = request({ float });
+    const pieces = [...pcmPieces(body, 7001)];
+    assert.ok(pieces.length > 2);
+    assert.deepEqual(Buffer.concat(pieces), expected);
+    const voices = pipe.voices(pieces);
+    const chat = phoneChat(() => true);
+    const job = phoneProfile()(body, Buffer.from(JSON.stringify({ text })), () => false, Date.now(), voices.finish);
+    chat.track("peer", job);
+    const data = await job;
+    const lines = output.read().toString().trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(lines.map(l => l.first).slice(0, 2), [true, false]);
+    assert.deepEqual(Buffer.concat(lines.slice(0, -1).map(l => Buffer.from(l.pcm, "base64"))), expected);
+    assert.equal(lines.at(-1).raw, text);
+    voices.drop();
+    assert.equal(output.read(), null, "a finished take is not dropped");
+    const sending = chat.prepare("peer", frame("speakers-" + float));
+    input.write(JSON.stringify({ voice: lines[0].voice, speakers: { voices: [{ voice: "A", usual: true, percent: 55 },
+      { voice: "B", percent: 45 }], turns: [{ voice: "A", starts: "Here are fifteen" }, { voice: "B", starts: "before the cleanup" }] } }) + "\n");
+    const { payload } = JSON.parse(await sending).payload.context.records[0];
+    assert.match(payload.measurements, /2 speakers: voice A 55%, voice B 45%/);
+    assert.equal(payload.speakers.turns[1].starts, "before the cleanup");
+    assert.doesNotMatch(JSON.stringify(payload), /"pcm"|"at":/);
+    assert.ok(data.who.value);
+    input.end();
+  }
+  const output = new PassThrough();
+  phoneTiming(new PassThrough(), output).voices([Buffer.alloc(4)]).drop();
+  assert.equal(JSON.parse(output.read().toString().trim().split("\n").at(-1)).drop, true);
+});

@@ -61,6 +61,21 @@ function takeLines(p, scope) {
   function line(label, value) {
     lines.push(label.padEnd(Math.min(16, 31 - value.length)) + value);
   }
+  const plain = value => typeof value === "string" && /^[\p{L}\p{N}_ '’.-]{1,40}$/u.test(value);
+  const cap = value => value[0].toUpperCase() + value.slice(1);
+  const who = (Array.isArray(p.speakers?.who) ? p.speakers.who : []).slice(0, 8)
+    .filter(w => plain(w?.speaker) && Number.isInteger(w.percent));
+  if (who.length) {
+    lines.push("", who.length === 1 ? "Speaker" : who.length + " speakers");
+    for (const w of who) line(cap(w.speaker), who.length > 1 ? w.percent + "%" : w.usual ? "usual voice" : "other voice");
+    const turns = (Array.isArray(p.speakers.turns) ? p.speakers.turns : []).slice(0, 40)
+      .filter(t => plain(t?.speaker) && typeof t.starts === "string");
+    if (turns.length > 1) {
+      lines.push("", "Who said what");
+      for (const t of turns) lines.push(cap(t.speaker) + (t.rough ? " ~ " : ": ") +
+        "“" + t.starts.replace(/[\r\n]+/g, " ").slice(0, 160) + "…”");
+    }
+  }
   function field(label, value, unit = "", signed = false) {
     if (Number.isFinite(value) && Math.abs(value) < 100000 && (signed || value >= 0))
       line(label, (signed && value > 0 ? "+" : "") + value + unit);

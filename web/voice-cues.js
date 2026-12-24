@@ -400,7 +400,7 @@
     inputs.set(node, media => inputKey(media).then(value => { key = value; }, () => {}));
     let local, raw = "", cleaned = "";
     try { local = helper?.capture(message => { status = message; }); } catch { /* browser only */ }
-    let result, alignment, stopped = false, consumed = false, endedAt;
+    let result, alignment, who, stopped = false, consumed = false, endedAt;
     latest = null;
     lastNote = "";
     status = "Listening during chat dictation";
@@ -429,6 +429,11 @@
             result = stream.finish(analysis.countWords(raw), endedAt, true);
             if (result?.accents?.length && result.span < 16)
               alignment = local?.align(raw, result.accents.map(p => p.i));
+            const heard = local?.voices(raw);
+            if (heard) {
+              who = {};
+              who.ready = heard.then(value => { who.value = value; }, () => {});
+            }
           }
         }
       } catch { /* acoustic observations still work */ }
@@ -471,7 +476,7 @@
       let parts;
       try {
         if (accepted && note) parts = deliver?.(ownerKey, text, note, estimates, source, cleaned, selection.start,
-          refinement, target || undefined);
+          refinement, target || undefined, who);
       } catch { /* delivery must never prevent T3 from committing the text */ }
       const value = commitDraft.call(this, text, selection);
       lastNote = note ? note.slice(0, -1) + " · " + source.device + " · " + source.microphone + "]" : "";
@@ -486,6 +491,15 @@
       status = limited ? "Recording quality uncertain. Profile unchanged" :
         !note ? "No reliable cues for the last dictation" :
         point ? "Last dictation measured" : "More speech needed for calibration";
+      // Another person's take, or a shared one, must not move the usual speaker's baseline.
+      const shared = () => who?.value && (who.value.voices.length > 1 ||
+        (who.value.voices[0].voice !== "?" && !who.value.voices[0].usual));
+      if (point && shared()) {
+        point = null;
+        status = "More than the usual voice in the last dictation. Profile unchanged";
+      } else if (point && accepted && local) who?.ready.then(() => {
+        if (shared()) save(history().filter(r => r.id !== local.id));
+      });
       if (point) {
         rows.push({ point, detail: result.detail, label: null, inputKey: key, source, id: accepted ? local?.id : undefined });
         if (rows.length > 96) {
@@ -530,6 +544,49 @@
       return node;
     }
   });
+
+  function voiceList(section, classes, voices, pending, update) {
+    if (!voices || (!voices.available && !voices.voices.length)) return;
+    const info = document.createElement("p");
+    info.className = classes.rowDesc;
+    info.textContent = "Tell speakers apart " + (voices.on ? "on" : "off") + ". Compares voiceprints on this computer " +
+      "and tells the model who said what. Voiceprints and audio are not sent.";
+    const list = document.createElement("div");
+    list.className = "flex flex-wrap items-center gap-2";
+    section.append(info, list);
+    function button(title, click, parent = list) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = classes.button;
+      b.textContent = title;
+      b.disabled = pending;
+      b.addEventListener("click", click);
+      parent.append(b);
+    }
+    if (voices.available) button(voices.on ? "Stop telling speakers apart" : "Tell speakers apart",
+      () => update({ action: "voices", on: !voices.on }));
+    for (const voice of voices.voices) {
+      const item = document.createElement("div");
+      item.className = list.className;
+      const name = document.createElement("input");
+      name.type = "text";
+      name.maxLength = 32;
+      name.value = voice.name || "";
+      name.placeholder = "Voice " + voice.id;
+      name.disabled = pending;
+      name.setAttribute("aria-label", "Name for voice " + voice.id);
+      name.style.cssText = "width:9rem;padding:2px 8px;border:1px solid var(--border);border-radius:6px;" +
+        "background:transparent;color:inherit;font:inherit;font-size:13px";
+      name.addEventListener("change", () => update({ action: "voice.name", voice: voice.id, name: name.value }));
+      const about = document.createElement("span");
+      about.className = classes.rowDesc;
+      about.textContent = "Voice " + voice.id + (voice.usual ? ", the usual voice" : "") + ". " + voice.takes +
+        (voice.takes === 1 ? " take, " : " takes, ") + voice.minutes + " min";
+      item.append(name, about);
+      button("Forget", () => update({ action: "voice.forget", voice: voice.id }), item);
+      section.append(item);
+    }
+  }
 
   function settings(row, classes) {
     const section = document.createElement("div");
@@ -627,7 +684,7 @@
       controls.className = actions.className;
       section.append(storage, controls);
       if (confirm === "archive") {
-        button("Erase recordings, texts and trained model", () => {
+        button("Erase recordings, texts, voiceprints and trained model", () => {
           confirming = false;
           update({ action: "erase" });
         }, undefined, controls);
@@ -638,7 +695,9 @@
         if (archive.available) button(archive.timing ? "Disable word timing" : "Enable word timing", () =>
           update({ action: "timing", on: !archive.timing }), archive.timing, controls);
         if (archive.canTrain) button("Train on GPU", () => update({ action: "train" }), undefined, controls);
-        if (archive.count) button("Erase archive", () => draw("archive"), undefined, controls);
+        if (archive.count || archive.voices?.voices.length)
+          button("Erase archive", () => draw("archive"), undefined, controls);
+        voiceList(section, classes, archive.voices, pending, update);
       }
     }
     draw();

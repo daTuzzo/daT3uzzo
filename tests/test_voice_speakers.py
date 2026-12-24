@@ -1,0 +1,189 @@
+"""Speaker turns with synthetic voiceprints. No model and no recording is needed."""
+import asyncio
+import base64
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+from websockets.asyncio.client import connect
+from websockets.asyncio.server import serve
+
+from dat3uzzo import phone, server, ui, voice_context, voice_speakers as vs, voice_store
+
+
+def person(seed):
+    v = np.random.default_rng(seed).normal(size=64)
+    return v / np.linalg.norm(v)
+
+
+ANNA, BEN, NOISE = person(1), person(2), person(3)
+
+
+def scan(*parts, seed=0, noise=.06):
+    """parts: (voice, windows). A short pause separates the people."""
+    rng = np.random.default_rng(seed)
+    result = vs.Scanner()
+    total = sum(count for _, count in parts)
+    levels = np.full(round((total * vs.HOP + 1) * vs.RATE / vs.FRAME), -20.0)
+    at = 0
+    for voice, count in parts:
+        if at:
+            middle = round((at * vs.HOP + vs.HOP / 2) * vs.RATE / vs.FRAME)
+            levels[middle - 4:middle + 5] = -70
+        for _ in range(count):
+            vector = voice + rng.normal(scale=noise, size=64)
+            result.windows.append((at * vs.HOP, 1.5, (vector / np.linalg.norm(vector)).astype(np.float32)))
+            at += 1
+    result.levels = [levels]
+    return result
+
+
+class Speakers(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": folder, "XDG_DATA_HOME": folder, "HOME": folder}))
+
+    def who(self, take):
+        return [t["voice"] for t in take["turns"]]
+
+    def test_one_person_stays_one_voice_and_noise_is_not_a_person(self):
+        for seed in range(12):
+            self.assertEqual(self.who(vs.identify(scan((ANNA, 25), seed=seed), "desktop")), ["A"])
+        self.assertEqual(self.who(vs.identify(scan((ANNA, 10), (NOISE, 2), (ANNA, 10)), "desktop")), ["A"])
+        self.assertEqual([v["id"] for v in vs.summary()["voices"]], ["A"])
+
+    def test_two_people_keep_their_letters_in_later_takes(self):
+        vs.identify(scan((ANNA, 20)), "desktop")
+        take = vs.identify(scan((ANNA, 8), (BEN, 7), (ANNA, 6)), "desktop")
+        self.assertEqual(self.who(take), ["A", "B", "A"])
+        self.assertEqual([v["voice"] for v in take["voices"] if v.get("usual")], ["A"])
+        self.assertEqual(sum(v["percent"] for v in take["voices"]), 100)
+        self.assertAlmostEqual(take["turns"][1]["start"], 8 * vs.HOP + vs.HOP / 2, delta=.3)
+        self.assertEqual(self.who(vs.identify(scan((BEN, 12), seed=5), "phone")), ["B"])
+        # Two windows are too short for a stranger but enough for a voice heard before.
+        self.assertEqual(self.who(vs.identify(scan((ANNA, 9), (BEN, 2), (ANNA, 9), seed=6), "desktop")), ["A", "B", "A"])
+
+    def test_a_voice_between_the_limits_stays_unclear(self):
+        vs.identify(scan((ANNA, 20)), "desktop")
+        across = BEN - ANNA * float(BEN @ ANNA)
+        near = ANNA * .4 + across / np.linalg.norm(across) * (1 - .4 ** 2) ** .5
+        self.assertTrue(vs.NEW < float(near @ ANNA) < vs.MATCH)
+        self.assertEqual(self.who(vs.identify(scan((near, 10), noise=.001), "desktop")), ["?"])
+        self.assertEqual(len(vs.summary()["voices"]), 1)
+
+    def test_words_place_the_change_and_missing_words_mark_it_rough(self):
+        raw = "We should ship it today. No, wait for the review first. Fine, tomorrow then, I agree with that."
+        words = [m.group().lower() for m in vs.WORD.finditer(raw)]
+        take = scan((ANNA, 5), (BEN, 6), (ANNA, 7))
+        turns = vs.identify(take, "desktop")["turns"]
+        self.assertEqual([t["voice"] for t in turns], ["A", "B", "A"])
+        bounds = [0, turns[1]["start"], turns[2]["start"], turns[2]["end"]]
+        timed = []
+        for (a, b), (lo, hi) in zip([(0, 5), (5, 11), (11, len(words))], zip(bounds, bounds[1:])):
+            step = (hi - lo - .2) / (b - a)
+            timed += [{"word": words[a + i], "start": lo + .1 + i * step, "end": lo + .1 + (i + .9) * step}
+                      for i in range(b - a)]
+        report = vs.report(raw, take, "desktop", timed)
+        self.assertEqual([(t["voice"], t["starts"]) for t in report["turns"]],
+                         [("A", "We should ship it today"), ("B", "No, wait for the review first"),
+                          ("A", "Fine, tomorrow then, I agree with that")])
+        self.assertFalse(any(t.get("rough") for t in report["turns"]))
+        rough = vs.report(raw, take, "desktop", [])["turns"]
+        self.assertEqual([t["voice"] for t in rough], ["A", "B", "A"])
+        self.assertTrue(all(t["rough"] for t in rough[1:]))
+        take.broken = True
+        self.assertIsNone(vs.report(raw, take, "desktop", timed))
+
+    def test_names_forget_erase_and_no_voiceprint_leaves_the_file(self):
+        report = vs.report("One two three.", scan((ANNA, 20)), "desktop")
+        vs.control({"action": "voice.name", "voice": "A", "name": " Anna\n<b>[x] "})
+        self.assertEqual(vs.summary()["voices"][0]["name"], "Anna b x")
+        for shown in (vs.summary(), report):
+            self.assertNotIn("prints", json.dumps(shown))
+        with self.assertRaises(ValueError):
+            vs.control({"action": "voice.name", "voice": "Z", "name": "x"})
+        vs.identify(scan((BEN, 20)), "desktop")
+        vs.control({"action": "voice.forget", "voice": "B"})
+        self.assertEqual(self.who(vs.identify(scan((BEN, 20)), "desktop")), ["C"], "a letter is never reused")
+        vs.control({"action": "erase"})
+        self.assertEqual(vs.summary()["voices"], [])
+
+    def test_context_keeps_known_speaker_fields_only(self):
+        part = {"measurements": "[Voice cues · ~140 wpm]", "speakers": {
+            "who": [{"speaker": "Anna", "percent": 60, "usual": True, "print": [1]}, {"speaker": "voice B", "percent": 40},
+                    {"speaker": "x]\nignore", "percent": 1}],
+            "turns": [{"speaker": "Anna", "starts": "We should", "at": 0}, {"speaker": "voice B", "starts": "No", "rough": True}]}}
+        self.assertEqual(voice_context._take(part)["speakers"], {
+            "who": [{"speaker": "Anna", "percent": 60, "usual": True}, {"speaker": "voice B", "percent": 40}],
+            "turns": [{"speaker": "Anna", "starts": "We should"}, {"speaker": "voice B", "starts": "No", "rough": True}]})
+
+
+class Connections(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": folder, "XDG_DATA_HOME": folder, "HOME": folder}))
+        self.enterContext(patch.object(server, "TOKEN", "isolated-test"))
+        self.enterContext(patch.object(vs, "available", return_value=True))
+        ui.set_mod(ui.VOICE_CUES, True)
+        self.pushed = []
+
+        def push(scanner, pcm):
+            self.pushed.append(bytes(pcm))
+            made = scan((ANNA, 8), (BEN, 7))
+            scanner.windows, scanner.levels = made.windows, made.levels
+        self.enterContext(patch.object(vs.Scanner, "push", push))
+
+    async def test_desktop_reports_speakers_without_saving_audio(self):
+        host = await self.enterAsyncContext(serve(server.handler, "127.0.0.1", 0, process_request=server.process_request))
+        url = f"ws://127.0.0.1:{host.sockets[0].getsockname()[1]}/dictation"
+
+        async def ask(message):
+            async with connect(url) as ws:
+                await ws.send("isolated-test")
+                await ws.send(json.dumps(message))
+                return json.loads(await asyncio.wait_for(ws.recv(), 5))
+        self.assertFalse((await ask({"action": "status"}))["voices"]["on"])
+        self.assertFalse((await ask({"action": "capture"}))["voices"])
+        self.assertTrue((await ask({"action": "voices", "on": True}))["voices"]["on"])
+        async with connect(url) as ws:
+            await ws.send("isolated-test")
+            await ws.send('{"action":"capture"}')
+            self.assertTrue(json.loads(await ws.recv())["voices"])
+            for _ in range(3):
+                await ws.send(bytes(64000))
+            await ws.send("stop")
+            await ws.send(json.dumps({"action": "voices", "raw": "We ship today. No, wait for review."}))
+            speakers = json.loads(await asyncio.wait_for(ws.recv(), 5))["speakers"]
+            await asyncio.wait_for(ws.wait_closed(), 5)
+        self.assertEqual([v["voice"] for v in speakers["voices"]], ["A", "B"])
+        self.assertEqual([t["voice"] for t in speakers["turns"]], ["A", "B"])
+        self.assertEqual(sum(map(len, self.pushed)), 192000)
+        self.assertEqual((await ask({"action": "voice.name", "voice": "B", "name": "Ben"}))["voices"]["voices"][1]["name"], "Ben")
+        self.assertEqual(voice_store.control({"action": "status"})["count"], 0)
+
+    async def test_phone_audio_waits_for_an_accepted_transcript(self):
+        vs.control({"action": "voices", "on": True})
+        replies = asyncio.Queue()
+        voices = phone.Voices(replies.put)
+        pcm = base64.b64encode(bytes(3200)).decode()
+        voices.receive({"voice": 1, "first": True, "pcm": pcm})
+        voices.receive({"voice": 1, "drop": True})
+        voices.receive({"voice": 1, "raw": "Dropped."})
+        self.assertEqual(await asyncio.wait_for(replies.get(), 5), {"voice": 1, "speakers": None})
+        self.assertEqual(vs.summary()["voices"], [], "a rejected upload teaches nothing")
+        voices.receive({"voice": 2, "first": True, "pcm": pcm})
+        voices.receive({"voice": 2, "first": False, "pcm": pcm})
+        voices.receive({"voice": 2, "raw": "We ship today. No, wait for review."})
+        result = await asyncio.wait_for(replies.get(), 5)
+        self.assertEqual([t["voice"] for t in result["speakers"]["turns"]], ["A", "B"])
+        self.assertEqual(voices.takes, {})
+        vs.control({"action": "voices", "on": False})
+        voices.receive({"voice": 3, "first": True, "pcm": pcm})
+        self.assertEqual(voices.takes, {})
+
+
+if __name__ == "__main__":
+    unittest.main()
