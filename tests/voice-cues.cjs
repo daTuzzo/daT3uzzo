@@ -393,6 +393,25 @@ async function hiddenDelivery() {
   await click(next);
   assert.equal(rendered.length, 0, "replacement waveform closes the original panel");
 
+  // A linked environment's message is not in this PC's database. Its row props carry the record.
+  const linked = message("linked-message", true);
+  const old = { ...cue, sentLocal: "21:40", scope: "dictation",
+    measurements: clean.note.slice(0, -1) + " · possible emphasis at 3.1s (+7 dB)]" };
+  linked.__reactFiber$test = { memoizedProps: {}, return: { memoizedProps: { row: { message: {
+    id: "linked-message", text: "Words [Voice](t3-context://v1/voice-cues/vc_linked)",
+    context: { version: 1, records: [{ kind: "file", contextId: "f" },
+      { kind: "voice-cues", contextId: "vc_unreferenced", payload: { measurements: "[Voice cues · stale]" } },
+      { kind: "voice-cues", contextId: "vc_linked", payload: old }] } } } } } };
+  observe([{ target: linked, addedNodes: [] }]);
+  const lookupCount = lookups.length;
+  await click(linked.bars[0].children[0]);
+  assert.equal(lookups.length, lookupCount, "the page record needs no helper lookup");
+  assert.equal(rendered[0].children[0].children[0].textContent, "Voice cues · sent 21:40");
+  assert.match(rendered[0].children[1].textContent, /150 wpm/);
+  assert.doesNotMatch(rendered[0].children[1].textContent, /emphasis|stale/i);
+  events.pointerdown({ target: body });
+  assert.equal(rendered.length, 0);
+
   verify = true;
   const record = draft.capture(undefined, {}, null, true);
   await flush();

@@ -202,13 +202,29 @@
         const button = waveform(native.className);
         button.addEventListener("click", event => {
           event.stopPropagation();
-          const message = row.dataset.messageId;
-          return toggle(button, () => helper.control({ action: "context.lookup", message }));
+          const message = row.dataset.messageId, payloads = messagePayloads(row);
+          // A linked environment's messages are not in this PC's database. The page already holds them.
+          return toggle(button, async () => payloads.length ? voiceResult(payloads) :
+            helper.control({ action: "context.lookup", message }));
         });
         bar.append(button);
       }
     }
 
+    // The timeline row's props hold the message as sent, with its context records.
+    function messagePayloads(row) {
+      const key = Object.keys(row).find(k => k.startsWith("__reactFiber$"));
+      let fiber = row[key];
+      for (let depth = 0; fiber && depth < 12; depth++, fiber = fiber.return) {
+        const message = fiber.memoizedProps?.row?.message;
+        if (!message || message.id !== row.dataset.messageId) continue;
+        const text = typeof message.text === "string" ? message.text : "";
+        const records = Array.isArray(message.context?.records) ? message.context.records : [];
+        return records.filter(r => r?.kind === "voice-cues" && r.payload && typeof r.payload === "object" &&
+          text.includes("t3-context://v1/voice-cues/" + r.contextId + ")")).map(r => r.payload);
+      }
+      return [];
+    }
     // An answered question keeps its answers in provider form on the row's work entry.
     function answerPayloads(entry) {
       const key = Object.keys(entry).find(k => k.startsWith("__reactFiber$"));
@@ -219,8 +235,11 @@
       }
       return [];
     }
-    function answerResult(payloads) {
-      const parts = payloads.flatMap(p => Array.isArray(p.segments) ? p.segments : [p]);
+    function voiceResult(payloads) {
+      // Older records can have a timed peak with no matched word. The helper drops it too.
+      const parts = payloads.flatMap(p => Array.isArray(p.segments) ? p.segments : [p]).map(part =>
+        typeof part?.measurements === "string" ? { ...part, measurements:
+          part.measurements.replace(/ · possible emphasis at [^·\]]+(?= · |\])/g, "") } : part);
       if (!parts.length || parts.length > 128) return null;
       const result = parts.length === 1 ? { ...parts[0] } :
         { segments: parts, measurements: "[Voice cues · " + parts.length + " dictated sections]" };
@@ -252,7 +271,7 @@
       button.addEventListener("click", event => {
         event.stopPropagation();
         event.preventDefault();
-        return toggle(button, async () => answerResult(answerPayloads(entry)));
+        return toggle(button, async () => voiceResult(answerPayloads(entry)));
       });
       header.insertBefore(button, header.querySelector(':scope > [data-slot="tooltip-trigger"]'));
     }
