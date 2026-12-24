@@ -18,7 +18,7 @@ Both screenshots come from the stand-in test page in `eval/`, with made-up text.
 | **Sidebar peek** (`sidebar-peek`) | browser | While the main sidebar is closed, pointing at its button slides it in over the page. It slides away when the pointer leaves it, or after you open a thread from it. |
 | **Screen recorder** (`screen-recorder`) | desktop or browser, opt-in | Record a display or window and dictate a prompt. Send sends the message with the clip. Stop adds the clip to the draft for review. |
 | **Long dictation** (`long-dictation`) | desktop or browser | Split long microphone recordings into five-minute transcription requests, with or without video. |
-| **Voice cues** (`voice-cues`) | browser + helper, opt-in | Click the waveform beside Copy on a dictated message to see its measurements. Learns your usual pace and pitch locally. Optional English word timing, recording archive and personal training. |
+| **Voice cues** (`voice-cues`) | browser + helper, opt-in | Click the waveform beside Copy on a dictated message to see its measurements. Learns your usual pace and pitch locally. Can tell the people in one recording apart. Optional English word timing, recording archive and personal training. |
 | **Usage periods** (`usage-periods`) | client patch, optional | The Usage page with 180 days, 1 year and a custom range. Advanced: see [Client patches](#client-patches-advanced-optional). |
 
 ### Read aloud

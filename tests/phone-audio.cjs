@@ -533,3 +533,31 @@ test("the relay sends each sample once, in order, and Send carries the speakers"
   phoneTiming(new PassThrough(), output).voices([Buffer.alloc(4)]).drop();
   assert.equal(JSON.parse(output.read().toString().trim().split("\n").at(-1)).drop, true);
 });
+
+test("an instant Send still gets its record, and a stuck measurement cannot hold it for long", async () => {
+  const { phoneChat } = require("../dat3uzzo/phone-chat.cjs");
+  const data = await phoneProfile()(request(), Buffer.from(JSON.stringify({ text })));
+  const after = (ms, value) => new Promise(resolve => setTimeout(resolve, ms, value));
+  let greeted = 0;
+  const chat = phoneChat(() => true, { patience: 5000, connected: () => greeted++ });
+  chat.connect("peer", { once() {} });
+  assert.equal(greeted, 1);
+  // The failure seen in use: measured 1.7 s after Send, speakers later still.
+  const who = {};
+  who.ready = after(2200).then(() => { who.value = { voices: [{ voice: "A", usual: true, percent: 100 }] }; });
+  chat.track("peer", after(1700, { ...data, who }));
+  const sent = JSON.parse(await chat.prepare("peer", frame("instant")));
+  assert.match(sent.payload.context.records[0].payload.measurements, /speaker: voice A \(usual\)/);
+  assert.equal(chat.stats.late, 0);
+
+  const impatient = phoneChat(() => true, { patience: 150 });
+  impatient.track("peer", Promise.resolve({ ...data, who: { ready: new Promise(() => {}) } }));
+  const plain = JSON.parse(await impatient.prepare("peer", frame("plain")));
+  assert.doesNotMatch(JSON.stringify(plain), /speaker:/);
+  assert.match(plain.payload.context.records[0].payload.measurements, /150 wpm/);
+  impatient.track("peer", new Promise(() => {}));
+  const start = Date.now();
+  assert.equal(await impatient.prepare("peer", frame("stuck")), undefined);
+  assert.ok(Date.now() - start < 1500);
+  assert.equal(impatient.stats.late, 2);
+});

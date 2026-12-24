@@ -95,7 +95,9 @@ def _speakers(data):
     turns = [{"speaker": t["speaker"], "starts": t["starts"], **({"rough": True} if t.get("rough") is True else {})}
              for t in (data.get("turns") or [])[:40] if isinstance(t, dict) and label(t.get("speaker"))
              and isinstance(t.get("starts"), str) and 0 < len(t["starts"]) <= 160]
-    return {"who": who, **({"turns": turns} if turns else {})} if who else None
+    maybe = data.get("maybe")
+    return {"who": who, **({"turns": turns} if turns else {}),
+            **({"maybe": maybe} if label(maybe) else {})} if who else None
 
 
 def _details(parts, mixed):

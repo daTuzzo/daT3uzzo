@@ -289,6 +289,17 @@ test("one speaker is one short cue, and no report changes nothing", () => {
   }
 });
 
+test("a take that may be shared says so", () => {
+  const { remember, send } = fixture();
+  remember("env:one", text, note, { quality: "estimated" }, {}, text, text.length, undefined, undefined,
+    { value: { voices: [{ voice: "B", name: "Ben", percent: 100 }], maybe: { voice: "A", name: "Anna" } } });
+  const { payload } = send(frame).payload.context.records[0];
+  assert.match(payload.measurements, / · speaker: Ben, possibly also Anna\]$/);
+  assert.equal(payload.speakers.maybe, "Anna");
+  assert.match(payload.meaning, /say that it is uncertain/);
+  assert.match(require("../web/lib/voice-display.js")(payload).join("\n"), /Possibly also Anna/);
+});
+
 test("several takes in one draft keep their own speakers", () => {
   const { remember, send } = fixture();
   const more = text + " And the next one.";

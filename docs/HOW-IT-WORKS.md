@@ -85,19 +85,19 @@ Run `python -m unittest tests.test_voice_cues tests.test_voice_input tests.test_
 
 #### Speakers
 
-**Tell speakers apart** notes who said what when several people share one dictation. It starts off. Install it once in the helper environment, then restart the helper:
+**Tell speakers apart** notes who said what when several people share one dictation. It starts off. To turn it on, open **Settings > General > daT3uzzo > Voice cues** and click **Tell speakers apart**. The first time, the helper installs its optional packages and two voice models, about 150 MB, and checks the models against their SHA-256. From a terminal, run `python -m dat3uzzo.voice_speakers install`, then `python -m dat3uzzo.voice_speakers on`.
 
-1. Run `python -m pip install sherpa-onnx==2.0.4 numpy`.
-2. Run `python -m dat3uzzo.voice_speakers install`. It downloads a 38 MB voice model and checks its SHA-256.
-3. Turn it on under **Voice cues** in the settings, or run `python -m dat3uzzo.voice_speakers on`.
+It works with every microphone that T3 dictation can use on this computer, in chat, question answers and quote comments, and with a phone that dictates through the phone relay. macOS has no package for the English word timing, so turns there start at the nearest sentence.
 
-Pitch and pace overlap between people, so they cannot tell who is speaking. The helper compares neural voiceprints of 1.6 second windows on the CPU. A new voice needs about 3 seconds of speech in one take. A voice heard before can claim a turn of about 2 seconds. Shorter interjections stay with the surrounding speaker. A match that is neither close nor far becomes `unclear voice`. Overlapping speech goes to one speaker.
+Pitch and pace overlap between people, so they cannot tell who is speaking. The helper compares neural voiceprints of 1.6 second windows on the CPU. A new voice needs about 3 seconds of speech in one take. A voice heard before can claim a turn of about 2 seconds. Shorter interjections stay with the surrounding speaker. A match that is neither close nor far becomes `unclear voice`. A part that resembles two saved voices does not update a voiceprint. Each voice keeps a separate voiceprint for the phone and for every desktop microphone. One microphone makes different people sound more alike, so a shared take needs a voiceprint of each person on that microphone. One recording of about 10 seconds with a single speaker starts it. Until then a shared take can be reported as one speaker and `possibly also` the other.
+
+When a recording with one speaker was matched to the wrong person, click the right name under **The last recording** in the settings, or run `python -m dat3uzzo.voice_speakers was B`. That undoes the wrong match and teaches the right voice. Overlapping speech goes to one speaker.
 
 Each voice gets a letter that stays with it in later recordings. Type a name in the settings, or run `python -m dat3uzzo.voice_speakers name B Anna`. The voice heard most is marked as usual. **Forget** deletes one voiceprint. **Erase archive** deletes them all. `learn` builds voiceprints from saved recordings.
 
 The model receives the names or letters, the share of each speaker and the first words of each turn. English word timing places a turn exactly. Without it, or in another language, the turn starts at the nearest sentence and is marked `rough`. The voiceprints stay in `dictation/voices.json` in the data folder of the helper. They can identify a person, so ask before you keep the voice of someone else. A take shared with another voice does not change your pitch and pace baseline.
 
-The phone relay starts comparing while T3 transcribes, once T3 has accepted an earlier request from that phone. It learns from a take only after T3 accepts it. Send can wait up to 2.5 seconds for a comparison that is still running. The desktop never waits, so a very quick Send can miss the speakers.
+The phone relay loads the model when a phone connects and starts comparing while T3 transcribes. It learns from a take only after T3 accepts it. A Send that arrives before the take is measured can wait up to 7 seconds. The helper log gets one line per take with its length, the letters and shares of the voices, and how close they were to saved voices. The desktop never waits, so a very quick Send can miss the speakers.
 
 In a test, spliced takes of one saved voice and public speakers gave 97% of words to the right person, and 66 single-speaker takes showed no second voice. The recordings came from different microphones, which makes this easier than two people at one microphone. Relatives can sound closer than strangers. A match is a hint and proves nothing about identity.
 

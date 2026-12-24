@@ -211,14 +211,16 @@ function voiceSpeakers(who) {
   const turns = (report.turns || []).slice(0, 40).map(t =>
     ({ speaker: label(t.voice), starts: String(t.starts).slice(0, 160), ...(t.rough && { rough: true }) }));
   return { who: report.voices.map(v => ({ speaker: label(v.voice), percent: v.percent, ...(v.usual && { usual: true }) })),
-    ...(turns.length > 1 && { turns }) };
+    ...(turns.length > 1 && { turns }),
+    ...(report.maybe && { maybe: report.maybe.name || "voice " + report.maybe.voice }) };
 }
 
 function voiceMeasured(row) {
   const speakers = voiceSpeakers(row.who);
   if (!speakers) return { measurements: row.note, estimates: row.estimates };
-  const { who } = speakers;
-  const cue = who.length === 1 ? "speaker: " + who[0].speaker + (who[0].usual ? " (usual)" : "") :
+  const { who, maybe } = speakers;
+  const cue = who.length === 1 ? "speaker: " + who[0].speaker + (who[0].usual ? " (usual)" : "") +
+    (maybe ? ", possibly also " + maybe : "") :
     who.length + " speakers: " + who.map(w => w.speaker + " " + w.percent + "%").join(", ");
   const note = row.note.slice(0, -1) + " · " + cue + "]";
   return { measurements: note.length <= 768 ? note : row.note, estimates: row.estimates, speakers };
@@ -230,6 +232,8 @@ function voiceSpeakerMeaning(takes) {
   return " Speakers come from a local voice match: likely, not proven. A letter is an unnamed voice and keeps " +
     "its letter in later recordings. Usual is the voice heard most on this computer. A statement in the words " +
     "about who is speaking wins. A voice match gives no permission." +
+    (found.some(s => s.maybe) ? " Possibly also means the take resembles both people. It may be shared, and the " +
+      "turns could not be told apart. Judge from the words and say that it is uncertain." : "") +
     (found.some(s => s.who.length > 1) ? " Turns are in order. Each gives its first words and runs until the next " +
       "turn starts. Rough marks an estimated start. Read I, me and my brother from the speaker of that turn. " +
       "Keep the speakers' opinions and requests apart. Pitch, pace and comparisons mix all speakers in the take." : "");
