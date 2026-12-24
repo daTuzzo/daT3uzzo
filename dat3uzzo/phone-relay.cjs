@@ -66,7 +66,7 @@ function profileKey(h, id) {
 
 function relay(enabled, publish, upstream = 3773, align) {
   const profiles = new Map();
-  const chat = phoneChat(enabled);
+  const chat = phoneChat(enabled, { connected: () => { if (enabled()) align?.warm?.(); } });
   let pending = 0, requests = 0, measured = 0;
   const server = http.createServer((req, res) => {
     if (req.url === "/health" && req.method === "GET" && !req.headers["x-forwarded-for"]) {
@@ -95,8 +95,12 @@ function relay(enabled, publish, upstream = 3773, align) {
       pending++;
       h["accept-encoding"] = "identity";
       audio = collect(req, MAX_BODY);
-      // Compare voices during transcription, only for a phone T3 accepted earlier.
-      req.once("end", () => { if (profiles.has(profileKey(h, peer(h)))) hear(audio()); });
+      // Compare voices during transcription, only for a phone T3 already accepted: an earlier
+      // upload, or the chat connection that is open now.
+      req.once("end", () => {
+        const id = peer(h);
+        if (chat.active(id) || profiles.has(profileKey(h, id))) hear(audio());
+      });
     }
     let voices;
     function hear(body) {
@@ -214,7 +218,7 @@ function phoneTiming(input, output) {
     const timer = setTimeout(finish, 10000).unref();
     waiting.set(align, finish);
     output.write(JSON.stringify({ align, raw, windows }) + "\n");
-  }), { voices });
+  }), { voices, warm() { output.write('{"warm":true}\n'); } });
 }
 
 if (require.main === module) {

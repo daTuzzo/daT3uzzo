@@ -97,7 +97,7 @@ Each voice gets a letter that stays with it in later recordings. Type a name in 
 
 The model receives the names or letters, the share of each speaker and the first words of each turn. English word timing places a turn exactly. Without it, or in another language, the turn starts at the nearest sentence and is marked `rough`. The voiceprints stay in `dictation/voices.json` in the data folder of the helper. They can identify a person, so ask before you keep the voice of someone else. A take shared with another voice does not change your pitch and pace baseline.
 
-The phone relay starts comparing while T3 transcribes, once T3 has accepted an earlier request from that phone. It learns from a take only after T3 accepts it. Send can wait up to 2.5 seconds for a comparison that is still running. The desktop never waits, so a very quick Send can miss the speakers.
+The phone relay loads the model when a phone connects and starts comparing while T3 transcribes. It learns from a take only after T3 accepts it. A Send that arrives before the take is measured can wait up to 7 seconds. The helper log gets one line per phone take with its length, the letters and shares of the voices, and the time it took. The desktop never waits, so a very quick Send can miss the speakers.
 
 In a test, spliced takes of one saved voice and public speakers gave 97% of words to the right person, and 66 single-speaker takes showed no second voice. The recordings came from different microphones, which makes this easier than two people at one microphone. Relatives can sound closer than strangers. A match is a hint and proves nothing about identity.
 

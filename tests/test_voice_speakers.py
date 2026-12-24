@@ -66,6 +66,13 @@ class Speakers(unittest.TestCase):
         # Two windows are too short for a stranger but enough for a voice heard before.
         self.assertEqual(self.who(vs.identify(scan((ANNA, 9), (BEN, 2), (ANNA, 9), seed=6), "desktop")), ["A", "B", "A"])
 
+    def test_a_short_sound_is_reported_but_not_saved_as_a_person(self):
+        vs.identify(scan((ANNA, 20)), "desktop")
+        take = scan((ANNA, 12), (NOISE, 4), (ANNA, 6))
+        take.windows = [(t, .7 if 12 <= i < 16 else s, v) for i, (t, s, v) in enumerate(take.windows)]
+        self.assertEqual(self.who(vs.identify(take, "phone")), ["A", "?", "A"])
+        self.assertEqual([v["id"] for v in vs.summary()["voices"]], ["A"])
+
     def test_a_voice_between_the_limits_stays_unclear(self):
         vs.identify(scan((ANNA, 20)), "desktop")
         across = BEN - ANNA * float(BEN @ ANNA)
@@ -180,7 +187,14 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         result = await asyncio.wait_for(replies.get(), 5)
         self.assertEqual([t["voice"] for t in result["speakers"]["turns"]], ["A", "B"])
         self.assertEqual(voices.takes, {})
+        self.pushed.clear()
+        voices.warm()
+        vs.executor.submit(lambda: None).result(5)
+        self.assertEqual(len(self.pushed), 1, "a connecting phone loads the model")
         vs.control({"action": "voices", "on": False})
+        voices.warm()
+        vs.executor.submit(lambda: None).result(5)
+        self.assertEqual(len(self.pushed), 1)
         voices.receive({"voice": 3, "first": True, "pcm": pcm})
         self.assertEqual(voices.takes, {})
 

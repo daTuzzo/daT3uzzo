@@ -76,13 +76,18 @@ function peer(headers, proof = headers.dpop) {
   } catch { return; }
 }
 
-function phoneChat(enabled) {
+// A phone can send the moment the text arrives, before the take is measured. T3 drops a
+// silent socket after 15 seconds, so hold a Send for less than half of that.
+const PATIENCE = 7000;
+
+function phoneChat(enabled, { patience = PATIENCE, connected: greet } = {}) {
   const waiting = new Map(), pending = [], sent = new Map(), connected = new Map();
   const recent = new Map();
   let sequence = 0;
-  const stats = { mobileConnections: 0, attached: 0, previews: 0, historyPreviews: 0, takes: 0 };
+  const stats = { mobileConnections: 0, attached: 0, previews: 0, historyPreviews: 0, takes: 0, late: 0 };
   function connect(id, client, proof, supportsParts) {
     stats.mobileConnections++;
+    greet?.();
     connected.set(id, (connected.get(id) || 0) + 1);
     client.once("close", () => {
       if (connected.get(id) === 1) connected.delete(id);
@@ -121,15 +126,21 @@ function phoneChat(enabled) {
     setTimeout(() => { if (sent.get(retry) === value) sent.delete(retry); }, 600000).unref();
   }
   // Send can arrive while a successful transcription is still being measured.
-  async function settled(id) {
-    const jobs = [...waiting].filter(([, owner]) => owner === id).map(([job]) => job);
-    if (!jobs.length) return true;
+  async function until(work, deadline) {
     let timeout;
     try {
-      await Promise.race([Promise.allSettled(jobs),
-        new Promise(resolve => { timeout = setTimeout(resolve, 1500); })]);
+      await Promise.race([work, new Promise(resolve => {
+        timeout = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+      })]);
     } finally { clearTimeout(timeout); }
-    return enabled() && !jobs.some(job => waiting.has(job));
+  }
+  async function settled(id, deadline) {
+    const jobs = [...waiting].filter(([, owner]) => owner === id).map(([job]) => job);
+    if (!jobs.length) return true;
+    await until(Promise.allSettled(jobs), deadline);
+    const late = jobs.some(job => waiting.has(job));
+    if (late) stats.late++;
+    return enabled() && !late;
   }
   function match(id, text, source) {
     const rows = pending.filter(row => row.id === id && Date.now() - row.at <= 600000);
@@ -144,13 +155,12 @@ function phoneChat(enabled) {
     if (spans.length === 1 && Date.now() - newest > (spans[0].data.length < 16 ? 15000 : 120000)) return [];
     return spans;
   }
-  // A second voice changes who said what, so give a finished scan a moment before Send goes out.
-  async function heard(spans) {
-    const open = spans.map(s => s.data.who).filter(who => who?.ready && !("value" in who)).map(who => who.ready);
+  // Who said what matters more than a few seconds. Past the deadline the other cues still go.
+  async function heard(spans, deadline) {
+    const open = spans.map(s => s.data.who).filter(who => who?.ready && !("value" in who));
     if (!open.length) return;
-    let timeout;
-    await Promise.race([Promise.all(open), new Promise(resolve => { timeout = setTimeout(resolve, 2500); })]);
-    clearTimeout(timeout);
+    await until(Promise.all(open.map(who => who.ready)), deadline);
+    if (open.some(who => !("value" in who))) stats.late++;
   }
   function consume(spans) {
     for (const { row } of spans) pending.splice(pending.indexOf(row), 1);
@@ -169,10 +179,11 @@ function phoneChat(enabled) {
     const retry = JSON.stringify([id, key, digest(text)]);
     const previous = sent.get(retry);
     if (previous) return attachVoiceRecord(parsed, previous);
-    if (!await settled(id)) return;
+    const deadline = Date.now() + patience;
+    if (!await settled(id, deadline)) return;
     const spans = match(id, text, source);
     if (!spans.length) return;
-    await heard(spans);
+    await heard(spans, deadline);
     if (!enabled() || spans.some(({ row }) => !pending.includes(row))) return;
     const records = voiceRecords(text, spans);
     const frame = attachVoiceRecord(parsed, records);
@@ -188,12 +199,13 @@ function phoneChat(enabled) {
     const retry = JSON.stringify([id, parsed.key, digest(JSON.stringify(parsed.answers))]);
     const previous = sent.get(retry);
     if (previous) return attachVoiceAnswers(parsed, previous);
-    if (!await settled(id)) return;
+    const deadline = Date.now() + patience;
+    if (!await settled(id, deadline)) return;
     const answers = {}, used = [];
     for (const [question, text] of Object.entries(parsed.answers)) {
       const spans = match(id, text, source);
       if (!spans.length || spans.some(s => used.includes(s.row))) continue;
-      await heard(spans);
+      await heard(spans, deadline);
       if (!enabled() || spans.some(({ row }) => !pending.includes(row))) continue;
       used.push(...spans.map(s => s.row));
       answers[question] = { text, records: voiceRecords(text, spans, "answer") };

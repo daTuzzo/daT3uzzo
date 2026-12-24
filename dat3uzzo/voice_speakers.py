@@ -27,6 +27,7 @@ FRAME = 480
 WINDOW, HOP = 1.6, 0.8
 SWITCH_COST = 0.5       # evidence needed before the decoder changes voice
 MIN_WINDOWS = 4         # an unknown second voice needs about 3 s of speech
+MIN_SECONDS = 2.5       # less actual sound than this is reported, but not saved as a person
 SPLIT = 0.5             # two groups closer than this are one person
 MATCH, NEW = 0.45, 0.35  # between the two, the voice stays unclear
 MAX_VOICES, MAX_TURNS = 12, 40
@@ -293,7 +294,7 @@ def identify(scan, kind, learn=True):
             voice = None
             if best >= MATCH:
                 voice = saved[index]
-            elif best < NEW and own.sum() >= MIN_WINDOWS and learn:
+            elif best < NEW and own.sum() >= MIN_WINDOWS and spoken >= MIN_SECONDS and learn:
                 voice = {"id": _letter(data["next"]), "name": None, "takes": 0, "seconds": 0.0, "prints": {}}
                 data["next"] += 1
                 saved.append(voice)

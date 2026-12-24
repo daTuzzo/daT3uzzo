@@ -69,8 +69,16 @@ class Voices:
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
 
+    @staticmethod
+    def warm():
+        """A phone connected. Load the models now, so its first take does not wait for them."""
+        if ui.active(ui.VOICE_CUES) and voice_speakers.active():
+            voice_speakers.executor.submit(voice_speakers.Scanner().push, bytes(2 * voice_speakers.RATE * 2))
+            if voice_input.available() and voice_store.timing_enabled():
+                voice_speakers.executor.submit(voice_input._model)
+
     async def finish(self, key, raw, take):
-        speakers = None
+        speakers, started = None, time.monotonic()
         if take:
             def work():
                 timed = voice_input.available() and voice_store.timing_enabled()
@@ -78,6 +86,12 @@ class Voices:
                 return voice_speakers.report(raw, take[0], "phone", recognize=near)
             with contextlib.suppress(Exception):
                 speakers = await asyncio.get_running_loop().run_in_executor(voice_speakers.executor, work)
+            # Numbers and letters only, to explain a missing or wrong speaker later.
+            logging.getLogger("dat3uzzo").info(
+                "phone speakers: %.0f s of audio, %d windows, %s, %d changes, ready %.1f s after the text",
+                len(take[1]) / 32000, len(take[0].windows),
+                " ".join(f"{v['voice']}={v['percent']}%" for v in (speakers or {}).get("voices", [])) or "none",
+                (speakers or {}).get("changes", 0), time.monotonic() - started)
         with contextlib.suppress(OSError, RuntimeError):
             await self.reply({"voice": key, "speakers": speakers})
 
@@ -100,7 +114,9 @@ async def watch():
             try:
                 async for line in worker.stdout:
                     data = json.loads(line)
-                    if "voice" in data:
+                    if "warm" in data:
+                        voices.warm()
+                    elif "voice" in data:
                         voices.receive(data)
                         del data, line
                     elif "align" in data:
