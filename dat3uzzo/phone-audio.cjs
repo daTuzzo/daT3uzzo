@@ -10,14 +10,39 @@ const MAX_OPTIONS = 300000;
 const MAX_SAMPLES = 900 * 16000;
 const MAX_BODY = 4 + MAX_OPTIONS + MAX_SAMPLES * 4;
 
-async function analyze(body, text, rows, cancelled = () => false, receivedAt = Date.now(), verify) {
-  if (typeof text !== "string" || !text.trim() || text.length > 60000 ||
-      /^\s*[!/]/.test(text) || text.includes("[Voice cues") || body.length < 5) return null;
+function layout(body) {
+  if (body.length < 5) return null;
   const header = body.readUInt32LE(0);
   const start = 4 + (header & 0x7fffffff);
   const width = header >>> 31 ? 2 : 4;
   const count = (body.length - start) / width;
   if (start > MAX_OPTIONS + 4 || !Number.isInteger(count) || count < 1 || count > MAX_SAMPLES) return null;
+  return { start, width, count };
+}
+
+// 16-bit samples in pieces that fit one line of the private pipe to the helper.
+function* pcmPieces(body, samples = 240000) {
+  const shape = layout(body);
+  if (!shape) return;
+  const { start, width, count } = shape;
+  for (let i = 0; i < count; i += samples) {
+    const length = Math.min(samples, count - i);
+    if (width === 2) { yield body.subarray(start + i * 2, start + (i + length) * 2); continue; }
+    const pcm = Buffer.alloc(length * 2);
+    for (let j = 0; j < length; j++) {
+      const value = Math.round((body.readFloatLE(start + (i + j) * 4) || 0) * 32768);
+      pcm.writeInt16LE(Math.max(-32768, Math.min(32767, value)), j * 2);
+    }
+    yield pcm;
+  }
+}
+
+async function analyze(body, text, rows, cancelled = () => false, receivedAt = Date.now(), verify) {
+  if (typeof text !== "string" || !text.trim() || text.length > 60000 ||
+      /^\s*[!/]/.test(text) || text.includes("[Voice cues")) return null;
+  const shape = layout(body);
+  if (!shape) return null;
+  const { start, width, count } = shape;
   let options;
   try {
     options = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body.subarray(4, start)));
@@ -66,7 +91,7 @@ async function analyze(body, text, rows, cancelled = () => false, receivedAt = D
 // Each paired session gets an independent, memory-only baseline.
 function phoneProfile(align) {
   const rows = [];
-  return async function observe(audio, original, cancelled = () => false, receivedAt) {
+  return async function observe(audio, original, cancelled = () => false, receivedAt, voices) {
     try {
       const payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(original));
       let verification;
@@ -80,9 +105,17 @@ function phoneProfile(align) {
       }
       if (!result.note) return null;
       const text = payload.text.trim().replace(/\r\n?/g, "\n");
+      const who = voices && {};
+      if (who) who.ready = voices(text).then(value => {
+        who.value = value;
+        // Another person's take, or a shared one, must not move the usual speaker's baseline.
+        const other = value && (value.voices.length > 1 || (value.voices[0].voice !== "?" && !value.voices[0].usual));
+        const index = other ? rows.indexOf(result.sample) : -1;
+        if (index >= 0) rows.splice(index, 1);
+      }).catch(() => {});
       // CRC only indexes possible starts. A full SHA-256 match is required.
       const data = { digest: hash("sha256", text), anchor: crc32(text.slice(0, 12)),
-        length: text.length, note: result.note, estimates: result.estimates };
+        length: text.length, note: result.note, estimates: result.estimates, ...(who && { who }) };
       // Send takes a snapshot of this note. A late reply cannot mutate a sent record.
       if (verification) enrich(data, align, text, verification, prior).catch(() => {});
       return data;
@@ -96,4 +129,4 @@ async function enrich(data, align, text, { windows, clip }, prior) {
     data.note = analysis.describe(clip, prior, { aligned, raw: text, cleaned: text }).note;
 }
 
-module.exports = { analyze, MAX_BODY, phoneProfile };
+module.exports = { analyze, MAX_BODY, phoneProfile, pcmPieces };

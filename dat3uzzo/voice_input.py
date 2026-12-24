@@ -11,7 +11,7 @@ from functools import lru_cache
 
 from websockets.exceptions import ConnectionClosed
 
-from . import config, ui, voice_alignment, voice_context, voice_store, voice_train
+from . import config, ui, voice_alignment, voice_context, voice_speakers, voice_store, voice_train
 
 _decoder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dictation")
 _training = asyncio.Lock()
@@ -96,21 +96,31 @@ async def handler(ws, token):
                 if not await asyncio.to_thread(ready):
                     return
                 report = await asyncio.to_thread(train)
-        state = await asyncio.to_thread(voice_store.control, {"action": "status"} if capture or training else msg)
+        speaking = msg.get("action") in ("voices", "voice.name", "voice.forget")
+        if speaking:
+            await asyncio.to_thread(voice_speakers.control, msg)
+        state = await asyncio.to_thread(voice_store.control,
+                                        {"action": "status"} if capture or training or speaking else msg)
         if msg.get("action") == "erase":
             voice_context.clear()
+            await asyncio.to_thread(voice_speakers.control, msg)
         if not capture:
-            state.update(canTrain=await asyncio.to_thread(ready), report=report)
+            state.update(canTrain=await asyncio.to_thread(ready), report=report,
+                         voices=await asyncio.to_thread(voice_speakers.summary))
         timing = state["timing"] and available()
         from importlib.util import find_spec
         align = timing and find_spec("pocketsphinx") is not None
+        if capture:
+            state["voices"] = await asyncio.to_thread(voice_speakers.active)
+        voices = capture and state["voices"]
         await ws.send(json.dumps(dict(state, available=available(), align=align)))
-        if not capture or not (state["saving"] or timing):
+        if not capture or not (state["saving"] or timing or voices):
             return
 
         global active_captures
         pcm = bytearray()
         timings = []
+        scanner, unscanned = voice_speakers.Scanner(), bytearray()
         recognizer = None
         stopped = False
         length = 0
@@ -126,9 +136,17 @@ async def handler(ws, token):
                         return
                     if state["saving"] or align:
                         pcm.extend(frame)
+                    if voices:
+                        # Compare voices while the person speaks, so Stop leaves only the last seconds.
+                        unscanned.extend(frame)
+                        if len(unscanned) >= 128000:
+                            voice_speakers.executor.submit(scanner.push, bytes(unscanned))
+                            unscanned.clear()
                 elif frame == "stop" and not stopped and length:
                     stopped = True
                     frame = None
+                    if voices:
+                        voice_speakers.executor.submit(scanner.push, bytes(unscanned))
                 elif stopped:
                     data = json.loads(frame)
                     if data.get("action") == "align" and align:
@@ -139,7 +157,19 @@ async def handler(ws, token):
                         except Exception:
                             matched = []
                         await ws.send(json.dumps({"aligned": matched}))
-                        if not state["saving"]:
+                        if not (state["saving"] or voices):
+                            return
+                        continue
+                    if data.get("action") == "voices" and voices:
+                        voices = False
+                        try:
+                            speakers = await asyncio.get_running_loop().run_in_executor(
+                                voice_speakers.executor, voice_speakers.report, data.get("raw"), scanner,
+                                "desktop", timings)
+                        except Exception:
+                            speakers = None
+                        await ws.send(json.dumps({"speakers": speakers}))
+                        if not (state["saving"] or align):
                             return
                         continue
                     if not state["saving"] or data.get("action") != "commit" or data.get("bytes") != length:
@@ -160,7 +190,7 @@ async def handler(ws, token):
                         if words:
                             timings.extend(words)
                             await ws.send(json.dumps({"words": words}))
-                if stopped and not (state["saving"] or align):
+                if stopped and not (state["saving"] or align or voices):
                     return
         finally:
             active_captures = max(0, active_captures - 1)

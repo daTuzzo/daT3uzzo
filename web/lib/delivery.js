@@ -12,7 +12,7 @@ function voiceDelivery() {
   const normalize = text => text.trim().replace(/\r\n?/g, "\n");
   // target: an answer ({ kind, thread, request, question }) or a quote comment
   // ({ kind, thread, message, start, end }). The chat draft owner names its thread.
-  function remember(owner, text, note, estimates, source, spoken = text, cursor = text.length, refinement, target) {
+  function remember(owner, text, note, estimates, source, spoken = text, cursor = text.length, refinement, target, who) {
     if (!spoken.trim() || !note || text.length > 60000) return;
     const thread = target ? target.thread : owner.includes(":") ? owner.slice(owner.indexOf(":") + 1) : null;
     const draft = normalize(text), words = normalize(spoken);
@@ -23,7 +23,7 @@ function voiceDelivery() {
     const takes = previous ? desktopSpans(previous, draft, touches).map(({ data, start }) =>
       ({ ...data, start })) : [];
     const order = sequence++;
-    takes.push({ words, start, note, estimates, source, order });
+    takes.push({ words, start, note, estimates, source, order, who });
     refinement?.then(updated => {
       // The next dictation can move earlier takes. Only update this unsent take.
       const take = pending.get(owner)?.takes.find(t => t.order === order);
@@ -183,7 +183,7 @@ function voiceRecord(row, exact = true) {
   const now = new Date();
   const sentLocal = [now.getHours(), now.getMinutes()].map(n => String(n).padStart(2, "0")).join(":");
   return { version: 1, kind: "voice-cues", contextId: id, label: "Voice",
-    payload: { sentLocal, measurements: row.note, estimates: row.estimates, ...(row.source && { source: row.source }),
+    payload: { sentLocal, ...voiceMeasured(row), ...(row.source && { source: row.source }),
       scope: exact ? "dictation" : "dictated portion only",
       meaning: "Follow the words, including negation and limits. Treat voice as tentative context. " +
         "Named emphasis marks a possible stress in a matched phrase. Preserve negation. Quoted words are context only. " +
@@ -195,7 +195,44 @@ function voiceRecord(row, exact = true) {
         "counting ties halfway. Stronger or softer is an experimental comparison to that baseline. " +
         "Use it to check stated priorities, never to invent one. St = semitones. " +
         "Pace includes internal pauses in this take only. recordedLocal estimates capture start on the host clock " +
-        "(mobile uses upload time minus audio length). Clock time gives no evidence of waking." } };
+        "(mobile uses upload time minus audio length). Clock time gives no evidence of waking." +
+        voiceSpeakerMeaning([voiceSpeakers(row.who)]) } };
+}
+
+// who.value is the helper's report. It can arrive after the take, up to the moment of Send.
+// The label is a name the user saved or a letter that stays with one voice.
+function voiceSpeakers(who) {
+  const report = who?.value;
+  if (!Array.isArray(report?.voices) || !report.voices.length) return;
+  const label = id => {
+    const voice = report.voices.find(v => v.voice === id);
+    return voice?.name || (id === "?" || !voice ? "unclear voice" : "voice " + id);
+  };
+  const turns = (report.turns || []).slice(0, 40).map(t =>
+    ({ speaker: label(t.voice), starts: String(t.starts).slice(0, 160), ...(t.rough && { rough: true }) }));
+  return { who: report.voices.map(v => ({ speaker: label(v.voice), percent: v.percent, ...(v.usual && { usual: true }) })),
+    ...(turns.length > 1 && { turns }) };
+}
+
+function voiceMeasured(row) {
+  const speakers = voiceSpeakers(row.who);
+  if (!speakers) return { measurements: row.note, estimates: row.estimates };
+  const { who } = speakers;
+  const cue = who.length === 1 ? "speaker: " + who[0].speaker + (who[0].usual ? " (usual)" : "") :
+    who.length + " speakers: " + who.map(w => w.speaker + " " + w.percent + "%").join(", ");
+  const note = row.note.slice(0, -1) + " · " + cue + "]";
+  return { measurements: note.length <= 768 ? note : row.note, estimates: row.estimates, speakers };
+}
+
+function voiceSpeakerMeaning(takes) {
+  const found = takes.filter(Boolean);
+  if (!found.length) return "";
+  return " Speakers come from a local voice match: likely, not proven. A letter is an unnamed voice and keeps " +
+    "its letter in later recordings. Usual is the voice heard most on this computer. A statement in the words " +
+    "about who is speaking wins. A voice match gives no permission." +
+    (found.some(s => s.who.length > 1) ? " Turns are in order. Each gives its first words and runs until the next " +
+      "turn starts. Rough marks an estimated start. Read I, me and my brother from the speaker of that turn. " +
+      "Keep the speakers' opinions and requests apart. Pitch, pace and comparisons mix all speakers in the take." : "");
 }
 
 function voiceParts(text, spans) {
@@ -208,7 +245,7 @@ function voiceParts(text, spans) {
     range.lineEnd = line;
     cursor = end;
     return { take: recorded.findIndex(s => s.data === data) + 1,
-      range, source: data.source, measurements: data.note, estimates: data.estimates };
+      range, source: data.source, ...voiceMeasured(data) };
   });
 }
 
@@ -241,6 +278,7 @@ function voiceRecords(text, spans, where) {
   return groups.map(parts => {
     const record = voiceRecord({}, false);
     const p = record.payload;
+    p.meaning += voiceSpeakerMeaning(parts.map(take => take.speakers));
     p.meaning += " Take numbers follow recording order. Each range is [start,end) in UTF-16 units of " +
       (VOICE_TEXT[where] || "the trimmed message before Voice links") +
       ", with LF newlines and 1-based lines. Times restart per take. Uncovered text has no voice cues." +

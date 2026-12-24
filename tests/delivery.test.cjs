@@ -250,3 +250,52 @@ test("a quote comment joins a dictated draft, and a different or repeated quote 
   assert.equal(draft.payload.range.start, quote("Why this?").length + 2);
   assert.match(comment.payload.meaning, /comment on the Assistant quote/);
 });
+
+const heard = { voices: [{ voice: "A", name: "Anna", usual: true, percent: 60 }, { voice: "B", percent: 40 }],
+  changes: 1, turns: [{ voice: "A", at: 0, starts: "Please compare the first" },
+    { voice: "B", at: 25, starts: "and last paragraphs", rough: true }] };
+
+test("the model learns who said what, by saved name or stable letter", () => {
+  const { remember, send } = fixture();
+  const who = {};
+  remember("env:one", text, note, { quality: "estimated" }, {}, text, text.length, undefined, undefined, who);
+  // The report can arrive any time before Send.
+  who.value = heard;
+  const { payload } = send(frame).payload.context.records[0];
+  assert.match(payload.measurements, / · 2 speakers: Anna 60%, voice B 40%\]$/);
+  assert.deepEqual(payload.speakers, {
+    who: [{ speaker: "Anna", percent: 60, usual: true }, { speaker: "voice B", percent: 40 }],
+    turns: [{ speaker: "Anna", starts: "Please compare the first" },
+      { speaker: "voice B", starts: "and last paragraphs", rough: true }] });
+  assert.match(payload.meaning, /likely, not proven/);
+  assert.match(payload.meaning, /speaker of that turn/);
+  assert.match(payload.meaning, /gives no permission/);
+  const lines = require("../web/lib/voice-display.js")(payload).join("\n");
+  assert.match(lines, /2 speakers\nAnna\s+60%\nVoice B\s+40%/);
+  assert.match(lines, /Anna: “Please compare the first…”\nVoice B ~ “and last paragraphs…”/);
+});
+
+test("one speaker is one short cue, and no report changes nothing", () => {
+  for (const [value, expected] of [[{ voices: [heard.voices[0]] }, / · speaker: Anna \(usual\)\]$/],
+    [{ voices: [{ voice: "B", percent: 100 }] }, / · speaker: voice B\]$/],
+    [{ voices: [{ voice: "?", percent: 100 }] }, / · speaker: unclear voice\]$/], [undefined, /finish\]$/], [null, /finish\]$/]]) {
+    const { remember, send } = fixture();
+    remember("env:one", text, note, {}, {}, text, text.length, undefined, undefined, { value });
+    const { payload } = send(frame).payload.context.records[0];
+    assert.match(payload.measurements, expected);
+    assert.equal("speakers" in payload, Boolean(value));
+    assert.equal(/voice match/.test(payload.meaning), Boolean(value));
+    assert.doesNotMatch(payload.meaning, /Turns are in order/);
+  }
+});
+
+test("several takes in one draft keep their own speakers", () => {
+  const { remember, send } = fixture();
+  const more = text + " And the next one.";
+  remember("env:one", text, note, {}, {}, text, text.length, undefined, undefined, { value: heard });
+  remember("env:one", more, note, {}, {}, "And the next one.", more.length, undefined, undefined,
+    { value: { voices: [{ voice: "B", percent: 100 }] } });
+  const { payload } = send({ ...frame, payload: { ...frame.payload, text: more } }).payload.context.records[0];
+  assert.deepEqual(payload.segments.map(s => s.speakers.who.length), [2, 1]);
+  assert.match(payload.meaning, /Turns are in order/);
+});

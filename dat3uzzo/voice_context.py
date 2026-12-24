@@ -77,7 +77,25 @@ def _take(part):
         result["range"] = _numbers(part["range"], ("start", "end", "lineStart", "lineEnd"))
     if type(part.get("take")) is int and 1 <= part["take"] <= 128:
         result["take"] = part["take"]
+    speakers = _speakers(part.get("speakers"))
+    if speakers:
+        result["speakers"] = speakers
     return result
+
+
+def _speakers(data):
+    if not isinstance(data, dict) or not isinstance(data.get("who"), list):
+        return None
+
+    def label(value):
+        return isinstance(value, str) and re.fullmatch(r"[\w '’.-]{1,40}", value)
+    who = [{"speaker": w["speaker"], "percent": w["percent"], **({"usual": True} if w.get("usual") is True else {})}
+           for w in data["who"][:8] if isinstance(w, dict) and label(w.get("speaker"))
+           and type(w.get("percent")) is int and 0 <= w["percent"] <= 100]
+    turns = [{"speaker": t["speaker"], "starts": t["starts"], **({"rough": True} if t.get("rough") is True else {})}
+             for t in (data.get("turns") or [])[:40] if isinstance(t, dict) and label(t.get("speaker"))
+             and isinstance(t.get("starts"), str) and 0 < len(t["starts"]) <= 160]
+    return {"who": who, **({"turns": turns} if turns else {})} if who else None
 
 
 def _details(parts, mixed):
