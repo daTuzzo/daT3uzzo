@@ -12,6 +12,7 @@ from . import config
 
 CAP = 512 * 1024**2
 MAX_PCM = 900 * 32000
+_saving_changed_ms = 0
 LABELS = ("Neutral", "Emphatic", "Frustrated", "Sarcastic", "Excited")
 MODEL_NAME = "vosk-model-small-en-us-0.15"
 
@@ -40,14 +41,33 @@ def archive():
         file.chmod(0o600)
 
 
-def timing_enabled():
-    """The phone relay can check timing without creating or updating an archive."""
+def phone_preferences(upload_ms=None):
+    """Read the recording generation without creating or updating an archive."""
     path = config.data_dir() / "dictation" / "archive.sqlite"
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.1)) as db:
-            return db.execute("SELECT timing FROM preferences WHERE id=1").fetchone() == (1,)
+            timing, saving, generation = db.execute(
+                "SELECT timing,saving,generation FROM preferences WHERE id=1").fetchone() or (0, 0, None)
+            # An unpaired upload can reach this pipe only after transcription finishes.
+            eligible = saving and type(upload_ms) is int and upload_ms > _saving_changed_ms
+            return bool(timing), generation if eligible else None
     except sqlite3.Error:
-        return False
+        return False, None
+
+
+def timing_enabled():
+    return phone_preferences()[0]
+
+
+def phone_recording(offset):
+    """Local replay only. Never return saved audio over the helper socket."""
+    path = config.data_dir() / "dictation" / "archive.sqlite"
+    if not path.is_file():
+        return None
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        return db.execute("""SELECT created,pcm FROM samples
+            WHERE json_extract(data, '$.measurements.source.device')='Mobile'
+            ORDER BY created DESC LIMIT 1 OFFSET ?""", (offset,)).fetchone()
 
 
 def state(db):
@@ -66,6 +86,7 @@ def sample_id(value):
 
 
 def control(msg):
+    global _saving_changed_ms
     with archive() as db:
         action = msg["action"]
         if action in ("saving", "timing") and type(msg.get("on")) is bool:
@@ -81,6 +102,8 @@ def control(msg):
                 db.execute("UPDATE preferences SET model=NULL")
         elif action != "status":
             raise ValueError("Unknown action")
+        if action in ("saving", "erase"):
+            _saving_changed_ms = time.time_ns() // 1_000_000
         return state(db)
 
 

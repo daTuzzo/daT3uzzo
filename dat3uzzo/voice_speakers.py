@@ -6,6 +6,7 @@ windows. Chat context only receives a letter or a name the user typed, never a v
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -34,12 +35,13 @@ SWITCH_COST = 0.5       # evidence needed before the decoder changes voice
 MIN_WINDOWS = 4         # an unknown second voice needs about 3 s of speech
 MIN_SECONDS = 2.5       # less actual sound than this is reported, but not saved as a person
 SPLIT = 0.5             # two groups closer than this are one person
-MATCH, NEW = 0.45, 0.35  # between the two, the voice stays unclear
+MATCH, NEW = 0.55, 0.35
 MAX_VOICES, MAX_TURNS, MAX_MICS = 12, 40, 6
 WORD = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
 
 executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voices")
 _lock = threading.Lock()
+_generation = 0
 
 
 def model_path():
@@ -74,10 +76,10 @@ def _read():
         data = json.loads(_file().read_text(encoding="utf-8"))
         if isinstance(data.get("voices"), list):
             return {"on": data.get("on") is True, "next": int(data.get("next", 0)), "voices": data["voices"],
-                    "last": data.get("last")}
+                    "last": data.get("last"), "undo": data.get("undo")}
     except (OSError, ValueError, AttributeError, TypeError):
         pass
-    return {"on": False, "next": 0, "voices": [], "last": None}
+    return {"on": False, "next": 0, "voices": [], "last": None, "undo": None}
 
 
 def _write(data):
@@ -101,59 +103,90 @@ def summary():
     """For the settings page. Voiceprints stay in the file."""
     data = _read()
     usual, last = _usual(data["voices"]), data["last"]
-    return {"available": available(), "on": data["on"],
+    return {"available": available(), "on": data["on"], "undo": bool(data["undo"]),
             "last": last and {"voice": last["voice"], "at": time.strftime("%H:%M", time.localtime(last["at"])),
-                              "seconds": round(last["seconds"])}, "voices": [
+                              "stamp": last["at"], "seconds": round(last["seconds"])}, "voices": [
         {"id": v["id"], "name": v.get("name"), "usual": v is usual, "takes": v["takes"],
          "minutes": round(v["seconds"] / 60, 1)} for v in data["voices"]]}
 
 
 def control(msg):
+    global _generation
     with _lock:
         data = _read()
         action = msg["action"]
         if action == "voices" and type(msg.get("on")) is bool:
             data["on"] = msg["on"]
-        elif action in ("voice.name", "voice.forget", "voice.was"):
+            if not data["on"]:
+                _clear_last(data)
+        elif action == "voice.was":
+            last = data["last"]
+            if not last or msg.get("stamp", last["at"]) != last["at"]:
+                raise ValueError("Recording no longer available")
+            _correct(data, msg["voice"])
+        elif action == "voice.undo":
+            undo = data["undo"]
+            if not undo:
+                raise ValueError("No lesson to undo")
+            _restore(data, undo["before"])
+            last = data["last"] or undo.get("take")
+            if last and last["voice"] == undo["before"]["id"]:
+                last.update(voice=None, before=None)
+            data.update(undo=None, last=last)
+        elif action in ("voice.name", "voice.forget"):
             voice = next((v for v in data["voices"] if v["id"] == msg.get("voice")), None)
             if voice is None:
                 raise ValueError("Unknown voice")
             if action == "voice.forget":
                 data["voices"].remove(voice)
-                data["last"] = None
-            elif action == "voice.was":
-                _correct(data, voice)
+                data.update(last=None, undo=None)
             else:
                 # The name goes into chat context, so keep it to a plain label.
                 name = " ".join(re.sub(r"[^\w '’.-]", " ", str(msg.get("name") or "")).split())[:32]
                 voice["name"] = name or None
         elif action == "erase":
-            data.update(voices=[], next=0, last=None)
+            data.update(voices=[], next=0, last=None, undo=None)
         else:
             raise ValueError("Unknown action")
         _write(data)
+        if action in ("erase", "voice.forget") or (action == "voices" and not data["on"]):
+            _generation += 1
 
 
-def _correct(data, voice):
-    """The person says who the last recording was. Undo a wrong match, then learn the right one."""
-    import numpy as np
+def _restore(data, before):
+    voice = next(v for v in data["voices"] if v["id"] == before["id"])
+    if before["prints"]:
+        name = voice.get("name")
+        voice.clear()
+        voice.update(copy.deepcopy(before), name=name)
+    else:
+        data["voices"].remove(voice)
+
+
+def _new_voice(data):
+    if len(data["voices"]) >= MAX_VOICES:
+        raise ValueError("Forget a voice before adding another")
+    voice = {"id": _letter(data["next"]), "name": None, "takes": 0, "seconds": 0.0, "prints": {}}
+    data["next"] += 1
+    data["voices"].append(voice)
+    return voice
+
+
+def _correct(data, key):
+    """Only explicit confirmation can replace an existing print, including a polluted one."""
     last = data["last"]
-    if not last:
-        raise ValueError("No recording to correct")
-    before = last["before"]
-    if before and last["voice"] != voice["id"]:
-        for n, saved in enumerate(data["voices"]):
-            if saved["id"] == before["id"]:
-                if before["prints"]:
-                    data["voices"][n] = before
-                else:
-                    data["voices"].remove(saved)
-                break
-    if last["voice"] != voice["id"] or voice["prints"] == (before or {}).get("prints"):
-        _blend(voice, last["kind"], np.array(last["print"]), last["seconds"])
-        if last["voice"] != voice["id"]:
-            voice["takes"] += 1
-            voice["seconds"] += last["seconds"]
+    before = last.get("before")
+    if before and (before["prints"] or key != last["voice"]):
+        _restore(data, before)
+    voice = _new_voice(data) if key == "new" else next((v for v in data["voices"] if v["id"] == key), None)
+    if not voice:
+        raise ValueError("Unknown voice")
+    prior = before if before and key == last["voice"] else copy.deepcopy(voice)
+    data["undo"] = {"before": prior, "take": dict(last, voice=None, before=None)}
+    # A short clip is too weak to stand alone, so it only pulls the old print halfway.
+    keep = 0.0 if last["seconds"] >= 8 else last["seconds"]
+    _enrol(voice, last["kind"], last["print"], last["seconds"], keep)
+    voice.update(takes=prior["takes"] + 1, seconds=prior["seconds"] + last["seconds"])
     data["last"] = None
 
 
@@ -171,6 +204,7 @@ class Scanner:
     """Voiceprint of each overlapping window. push() can run while the person still speaks."""
 
     def __init__(self):
+        self.generation = _generation
         self.pending, self.frames, self.levels, self.windows, self.next = b"", [], [], [], 0
         self.broken = False
 
@@ -233,7 +267,7 @@ def _decode(score):
     return path
 
 
-def _split(E):
+def _split(E, prints=()):
     """The best two-voice reading of these windows, or None when one voice explains them."""
     import numpy as np
     if len(E) < 2 * MIN_WINDOWS:
@@ -251,25 +285,31 @@ def _split(E):
             break
         labels = update
         a, b = _unit(E[labels == 0].mean(0)), _unit(E[labels == 1].mean(0))
-    return labels if float(a @ b) < SPLIT else None
+    if float(a @ b) < SPLIT:
+        return labels
+    if len(prints) >= 2:
+        # A shared channel can pull both groups towards one print. Keep the split
+        # only if two different saved voices distinguish opposite groups.
+        left, right = np.array([[(p @ c).max() for p in prints] for c in (a, b)])
+        if ((left >= .50) & (left - right >= .12)).any() and ((right >= .50) & (right - left >= .12)).any():
+            return labels
+    return None
 
 
-def _prints(voice):
+def _prints(voice, kind=None):
     import numpy as np
-    return [np.array(p, dtype=np.float32) for p in voice["prints"].values()]
+    prints = voice["prints"]
+    values = [prints[kind]] if kind in prints else prints.values()
+    return [np.asarray(p, dtype=np.float32) for p in values]
 
 
-def _score(voice, vector):
-    return max((float(p @ vector) for p in _prints(voice)), default=-1.0)
-
-
-def _groups(E):
-    """People found in the take itself, without saved voices."""
+def _groups(E, prints):
+    """Cluster the take, using saved voices to check a close first split."""
     import numpy as np
     groups, done = [np.arange(len(E))], []
     while groups and len(groups) + len(done) < 4:
         group = groups.pop(0)
-        labels = _split(E[group])
+        labels = _split(E[group], prints if len(group) == len(E) else ())
         if labels is None:
             done.append(group)
         else:
@@ -277,12 +317,12 @@ def _groups(E):
     return np.stack([_unit(E[g].mean(0)) for g in done + groups])
 
 
-def segment(E, voices=()):
+def segment(E, voices=(), kind=None):
     """Label each window. Voices saved earlier can claim shorter turns than an unknown voice."""
     import numpy as np
-    centers = _groups(E)
+    prints = [np.stack(_prints(v, kind)) for v in voices if v["prints"]]
+    centers = _groups(E, prints)
     alone = _decode(E @ centers.T) if len(centers) > 1 else np.zeros(len(E), int)
-    prints = [np.stack(p) for p in map(_prints, voices) if p]
     if not prints:
         return alone
     # Every saved voice competes for every window. The average of a group that mixes two people
@@ -326,97 +366,142 @@ def _turns(scan, labels):
         lo = starts[i - 1] + WINDOW / 2 - 0.4
         hi = max(starts[i] + WINDOW / 2 + 0.4, lo + 0.3)
         a, b = round(lo * RATE / FRAME), min(len(levels) - 5, round(hi * RATE / FRAME))
-        smooth = [levels[k:k + 5].mean() for k in range(max(0, a), max(a + 1, b))]
-        change = (max(0, a) + int(np.argmin(smooth)) + 2.5) * FRAME / RATE if smooth else starts[i]
+        middle = (starts[i - 1] + starts[i] + WINDOW) / 2
+        # With no dip in level, keep the midpoint between window centres.
+        frame = min(range(a, b), key=lambda k: (levels[k:k + 5].mean(),
+                                               abs((k + 2.5) * FRAME / RATE - middle)), default=None)
+        change = (frame + 2.5) * FRAME / RATE if frame is not None else middle
         turns[-1][2] = change
         turns.append([int(labels[i]), change, None])
     turns[-1][2] = len(levels) * FRAME / RATE
     return turns
 
 
-def _heard(voice, kind):
-    return voice.get("heard", {}).get(kind, voice["seconds"] if kind in voice["prints"] else 0.0)
-
-
-def _teaches(voice, kind, best, second, spoken, people, rivals):
-    """Whether a matched part is clean enough to update a voiceprint."""
-    if kind in voice["prints"]:
-        enough = _heard(voice, kind) >= 45
-        # Without a voiceprint of the others on this microphone, a mix of two people is hard to spot.
-        if enough and any(kind not in v["prints"] for v in rivals):
-            return False
-        # On a microphone it knows, a voice scores high. A part that mixes two people scores lower,
-        # or resembles the other person too.
-        return best >= (0.75 if enough else MATCH) and best - second >= 0.25
-    # The first take on a new microphone. One microphone makes different people sound more alike,
-    # so somebody who already has a voiceprint on it scores close behind.
-    return people == 1 and spoken >= 8 and best >= 0.55 and best - second >= 0.08
-
-
-def _blend(voice, kind, center, spoken):
-    """Desktop, phone and every desktop microphone keep their own running average."""
+def _enrol(voice, kind, vector, spoken, keep=0.0):
+    """Set a voiceprint. keep is the weight in seconds of the one already there."""
     import numpy as np
-    old, heard = voice["prints"].get(kind), _heard(voice, kind)
-    mean = center * spoken + (np.array(old) * min(heard, 300.0) if old else 0)
-    voice["prints"][kind] = [round(float(x), 5) for x in _unit(mean)]
-    voice.setdefault("heard", {})[kind] = round(heard + spoken, 1)
-    for extra in [k for k in voice["prints"] if k not in ("desktop", "phone", kind)][:-MAX_MICS]:
-        del voice["prints"][extra]
+    prints = voice["prints"]
+    mean = np.asarray(vector) * spoken + (np.asarray(prints[kind]) * keep if keep and kind in prints else 0)
+    prints[kind] = [round(float(x), 5) for x in _unit(mean)]
+    heard = voice.setdefault("heard", {})
+    heard[kind] = round(spoken + (keep if kind in prints else 0), 1)
+    for extra in [k for k in prints if k not in ("desktop", "phone", kind)][:-MAX_MICS]:
+        del prints[extra]
+        heard.pop(extra, None)
+
+
+def _settles(voice, kind, scores, spoken):
+    """The first take makes a weak voiceprint. Let it grow to 45 s, only while nobody else saved
+    comes close. After that, or near another person, only a confirmation changes it."""
+    heard = voice.get("heard", {}).get(kind)
+    rival = scores[1][0] if len(scores) > 1 else -1
+    return heard is not None and heard < 45 and spoken >= MIN_SECONDS and scores[0][0] >= .60 and rival < NEW
+
+
+def _match(scores, saved, kind, count):
+    """Compare like microphones first. A plausible rival can veto a one-speaker reading."""
+    if not scores:
+        return None, []
+    best, index = scores[0]
+    second = scores[1][0] if len(scores) > 1 else -1
+    same = len(scores) > 1 and all(kind in saved[n]["prints"] for _, n in scores[:2])
+    lead = .12 if same and count >= MIN_WINDOWS else .20
+    # A mixed take can have a large lead and still resemble both people.
+    mixed = second >= .45 and best < .80
+    if kind in saved[index]["prints"] and not same:
+        # A rival known only on another input is at a disadvantage on this one.
+        mixed = second >= NEW
+    if mixed and same:
+        # Even a solo voice projects onto a similar print. Only count the excess as a rival.
+        a, b = (_prints(saved[n], kind)[0] for _, n in scores[:2])
+        mixed = second - best * float(a @ b) >= .18
+    # With one person saved there is no rival to compare, so a short take needs a closer match.
+    minimum = MATCH if len(scores) >= 2 or count >= MIN_WINDOWS else .60
+    if count >= 2 and best >= minimum and best - second >= lead and not mixed:
+        return saved[index], []
+    candidates = [saved[n].get("name") or "voice " + saved[n]["id"]
+                  for score, n in scores[:2] if score >= NEW]
+    return None, sorted(candidates) if len(candidates) == 2 else []
+
+
+def _contrast(groups, found, fits, saved):
+    """On a shared mic, compare each speaker's scores across two distinct groups."""
+    for label, other in (groups, groups[::-1]):
+        if found[label] or not found[other] or len(fits[label]) < 2:
+            continue
+        # A microphone may favour one print in both groups. Require an independent
+        # lead for each person over the other group, never assign by elimination.
+        (a, i), (b, j) = fits[label][:2]
+        if saved[i] is found[other]:
+            (a, i), (b, j) = (b, j), (a, i)
+        if saved[j] is not found[other] or a < .50 or a < b - .06:
+            continue
+        if len(fits[label]) > 2 and a - fits[label][2][0] < .12:
+            continue
+        scores = {n: score for score, n in fits[other]}
+        if a - scores[i] >= .20 and scores[j] - b >= .12:
+            found[label] = saved[i]
 
 
 def identify(scan, kind, learn=True):
-    """Name the voices of one take and remember them. Returns voices and turns, or None."""
+    """Match against a fixed set of voices. A shared take cannot teach even one of them."""
     import numpy as np
-    if not scan.windows:
+    if not scan.windows or scan.broken:
+        if learn:
+            with _lock:
+                data = _read()
+                if scan.generation == _generation and (data["last"] or data["undo"]):
+                    _clear_last(data)
+                    _write(data)
         return None
     E = np.stack([w[2] for w in scan.windows])
     seconds = np.array([w[1] for w in scan.windows]) * HOP / WINDOW
     with _lock:
+        # Forget and erase must also invalidate work still waiting on the CPU.
+        if learn and scan.generation != _generation:
+            return None
         data = _read()
         saved = data["voices"]
-        labels = segment(E, saved)
-        found, taken, fit, saved_before = {}, set(), [], list(saved)
-        for label in sorted(set(labels.tolist()), key=lambda k: -seconds[labels == k].sum()):
+        labels = segment(E, saved, kind)
+        groups = sorted(set(labels.tolist()), key=lambda k: -seconds[labels == k].sum())
+        single = len(groups) == 1
+        found, uncertain, fit, fits = {}, {}, [], {}
+        if learn:
+            _clear_last(data)
+        for label in groups:
             own = labels == label
             center, spoken = _unit(E[own].mean(0)), float(seconds[own].sum())
-            scores = sorted(((_score(v, center), n) for n, v in enumerate(saved)), reverse=True)
-            best, index = scores[0] if scores else (-1.0, None)
-            second = scores[1][0] if len(scores) > 1 else -1.0
+            scores = sorted(((max(float(p @ center) for p in _prints(v, kind)), n)
+                             for n, v in enumerate(saved) if v["prints"]), reverse=True)
             fit.append(" ".join(f"{saved[n]['id']}:{s:.2f}" for s, n in scores[:3]) or "-")
-            voice = None
-            if best >= MATCH:
-                voice = saved[index]
-            elif best < NEW and own.sum() >= MIN_WINDOWS and spoken >= MIN_SECONDS and learn:
-                voice = {"id": _letter(data["next"]), "name": None, "takes": 0, "seconds": 0.0, "prints": {}}
-                data["next"] += 1
-                saved.append(voice)
-            if voice is not None and learn:
-                before = json.loads(json.dumps(voice))
-                rivals = [v for v in saved if v is not voice and (v.get("name") or v["seconds"] >= 30)]
-                if own.sum() >= MIN_WINDOWS and (not voice["prints"] or _teaches(
-                        voice, kind, best, second, spoken, len(set(labels.tolist())), rivals)):
-                    _blend(voice, kind, center, spoken)
-                if voice["id"] not in taken:
+            voice, candidates = _match(scores, saved, kind, own.sum())
+            fits[label] = scores
+            if learn and single and len(E) >= 2:
+                novel = not scores or scores[0][0] < NEW
+                if novel and len(E) >= MIN_WINDOWS and spoken >= MIN_SECONDS and len(saved) < MAX_VOICES:
+                    voice = _new_voice(data)
+                before = copy.deepcopy(voice)
+                if voice:
+                    if not voice["prints"]:
+                        _enrol(voice, kind, center, spoken)
+                    elif not novel and _settles(voice, kind, scores, spoken):
+                        _enrol(voice, kind, center, spoken, voice["heard"][kind])
                     voice["takes"] += 1
-                voice["seconds"] += spoken
-            if learn and own.all() and own.sum() >= MIN_WINDOWS:
-                # Kept until the next take, so the person can say who this was.
+                    voice["seconds"] += spoken
                 data["last"] = {"kind": kind, "print": [round(float(x), 5) for x in center], "seconds": spoken,
-                                "voice": voice["id"] if voice else None, "at": time.time(),
-                                "before": before if voice else None}
-            if voice is not None:
-                taken.add(voice["id"])
+                                "voice": voice["id"] if voice else None, "at": time.time(), "before": before}
             found[label] = voice
+            uncertain[label] = candidates
+        if len(groups) == 2 and all((labels == k).sum() >= 2 for k in groups):
+            _contrast(groups, found, fits, saved)
+        uncertain = {k: v for k, v in uncertain.items() if not found[k]}
         usual = _usual(saved)
         if learn:
-            while len(saved) > MAX_VOICES:
-                spare = [v for v in saved if not v.get("name") and v["id"] not in taken and v is not usual]
-                if not spare:
-                    break
-                saved.remove(min(spare, key=lambda v: v["seconds"]))
             _write(data)
     def key(label):
-        return found[label]["id"] if found[label] else "?"
+        if found[label]:
+            return found[label]["id"]
+        return "?" if len(uncertain) == 1 else "?" + str(label + 1)
     turns = []
     for label, start, end in _turns(scan, labels):
         if turns and turns[-1]["voice"] == key(label):
@@ -433,15 +518,17 @@ def identify(scan, kind, learn=True):
         else:
             voices.append({"voice": key(label), "share": share,
                            **({"name": voice["name"]} if voice and voice.get("name") else {}),
+                           **({"candidates": uncertain[label]} if uncertain.get(label) else {}),
                            **({"usual": True} if voice is not None and voice is usual else {})})
     for v in voices:
         v["percent"] = round(100 * v.pop("share"))
-    result = {"voices": voices, "turns": turns, "fit": " | ".join(fit)}
-    # One voice that also resembles somebody else can be a mix of both that the decoder missed.
-    if len(voices) == 1 and len(scores) > 1 and scores[1][0] >= MATCH and scores[0][0] < 0.8:
-        other = saved_before[scores[1][1]]
-        result["maybe"] = {"voice": other["id"], **({"name": other["name"]} if other.get("name") else {})}
-    return result
+    return {"voices": voices, "turns": turns, "fit": " | ".join(fit)}
+
+
+def _clear_last(data):
+    data["last"] = None
+    if data["undo"]:
+        data["undo"].pop("take", None)
 
 
 # --- turns to words ---------------------------------------------------------------------------
@@ -501,7 +588,8 @@ def place(raw, scan, turns, words_near):
     edges, kept = ends | {0, len(tokens)}, []
     for i, turn in enumerate(result):
         stop = result[i + 1]["first"] if i + 1 < len(result) else len(tokens)
-        if stop - turn["first"] < 3 and not (turn["first"] in edges and stop in edges):
+        if (not turn["voice"].startswith("?") and stop - turn["first"] < 3
+                and not (turn["first"] in edges and stop in edges)):
             if not kept and i + 1 < len(result):
                 result[i + 1]["first"] = turn["first"]
         elif not kept or kept[-1]["voice"] != turn["voice"]:
@@ -516,13 +604,13 @@ def place(raw, scan, turns, words_near):
 
 def report(raw, scan, kind, timings=None, recognize=None, learn=True):
     """Everything the chat context may contain for one take."""
-    if not isinstance(raw, str) or not raw.strip() or len(raw) > 60000 or scan.broken:
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > 60000:
         return None
     take = identify(scan, kind, learn)
     if not take:
         return None
     turns = take["turns"]
-    result = {k: take[k] for k in ("voices", "fit", "maybe") if k in take}
+    result = {k: take[k] for k in ("voices", "fit") if k in take}
     if len(turns) > 1:
         result["changes"] = len(turns) - 1
 
@@ -607,23 +695,45 @@ def setup():
 def learn(limit):
     """Build voiceprints from the saved recordings, oldest first."""
     from .voice_store import archive
+    from .voice_input import desktop_kind
     with archive() as db:
         ids = [r[0] for r in db.execute(
             "SELECT id FROM samples WHERE length(pcm) > 160000 ORDER BY created DESC LIMIT ?", (limit,))]
     for key in reversed(ids):
         with archive() as db:
-            pcm = db.execute("SELECT pcm FROM samples WHERE id=?", (key,)).fetchone()[0]
+            row = db.execute("SELECT pcm,json_extract(data,'$.measurements.source') FROM samples WHERE id=?",
+                             (key,)).fetchone()
+        if not row:
+            continue
+        source = json.loads(row[1]) if row[1] else {}
+        kind = "phone" if source.get("device") == "Mobile" else desktop_kind(source.get("microphone"))
         scan = Scanner()
-        scan.push(pcm[:60 * RATE * 2])
-        identify(scan, "desktop")
+        scan.push(row[0][:60 * RATE * 2])
+        identify(scan, kind)
+
+
+def replay(offset):
+    """Use the relay's chunk size and today's prints. Do not teach or expose text."""
+    from .voice_store import phone_recording
+    row = phone_recording(offset)
+    if not row:
+        raise ValueError("No such phone recording")
+    created, pcm = row
+    scan = Scanner()
+    chunk = 15 * RATE * 2
+    for start in range(0, len(pcm), chunk):
+        scan.push(pcm[start:start + chunk])
+    return {"at": time.strftime("%Y-%m-%d %H:%M", time.localtime(created)),
+            "seconds": len(pcm) / (2 * RATE), "result": identify(scan, "phone", learn=False)}
 
 
 def main():
     parser = argparse.ArgumentParser(description="Tell voices apart in dictation")
     sub = parser.add_subparsers(dest="action", required=True)
-    for name in ("status", "install", "on", "off"):
+    for name in ("status", "install", "on", "off", "undo"):
         sub.add_parser(name)
     sub.add_parser("learn").add_argument("--limit", type=int, default=40)
+    sub.add_parser("replay").add_argument("--offset", type=int, default=0, help="phone takes back from the newest")
     naming = sub.add_parser("name")
     naming.add_argument("voice")
     naming.add_argument("name", nargs="*")
@@ -632,12 +742,17 @@ def main():
     args = parser.parse_args()
     if args.action == "install":
         print(setup() or "Ready.")
+    elif args.action == "undo":
+        control({"action": "voice.undo"})
     elif args.action == "was":
         control({"action": "voice.was", "voice": args.voice})
     elif args.action in ("on", "off"):
         control({"action": "voices", "on": args.action == "on"})
     elif args.action == "learn":
         learn(args.limit)
+    elif args.action == "replay":
+        print(json.dumps(replay(args.offset), indent=2, ensure_ascii=False))
+        return
     elif args.action == "name":
         control({"action": "voice.name", "voice": args.voice, "name": " ".join(args.name)})
     elif args.action == "forget":

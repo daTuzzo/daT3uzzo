@@ -206,24 +206,30 @@ function voiceSpeakers(who) {
   if (!Array.isArray(report?.voices) || !report.voices.length) return;
   const label = id => {
     const voice = report.voices.find(v => v.voice === id);
-    return voice?.name || (id === "?" || !voice ? "unclear voice" : "voice " + id);
+    if (!voice) return "unclear voice";
+    if (voice.candidates?.length === 2) return "unclear: " + voice.candidates.join(" or ");
+    if (id.startsWith("?")) return "unclear voice" + (id.length > 1 ? " " + id.slice(1) : "");
+    const name = voice.name || "voice " + id;
+    // Earlier helpers sent a winner and a possible second person for an unresolved take.
+    if (report.maybe && report.voices.length === 1)
+      return "unclear: " + [name, report.maybe.name || "voice " + report.maybe.voice].sort().join(" or ");
+    return name;
   };
   const turns = (report.turns || []).slice(0, 40).map(t =>
     ({ speaker: label(t.voice), starts: String(t.starts).slice(0, 160), ...(t.rough && { rough: true }) }));
-  return { who: report.voices.map(v => ({ speaker: label(v.voice), percent: v.percent, ...(v.usual && { usual: true }) })),
-    ...(turns.length > 1 && { turns }),
-    ...(report.maybe && { maybe: report.maybe.name || "voice " + report.maybe.voice }) };
+  return { who: report.voices.map(v => ({ speaker: label(v.voice), percent: v.percent,
+    ...(v.usual && !report.maybe && !v.candidates && { usual: true }) })), ...(turns.length > 1 && { turns }) };
 }
 
 function voiceMeasured(row) {
   const speakers = voiceSpeakers(row.who);
   if (!speakers) return { measurements: row.note, estimates: row.estimates };
-  const { who, maybe } = speakers;
-  const cue = who.length === 1 ? "speaker: " + who[0].speaker + (who[0].usual ? " (usual)" : "") +
-    (maybe ? ", possibly also " + maybe : "") :
+  const { who } = speakers;
+  const cue = who.length === 1 ? "speaker: " + who[0].speaker + (who[0].usual ? " (usual)" : "") :
     who.length + " speakers: " + who.map(w => w.speaker + " " + w.percent + "%").join(", ");
-  const note = row.note.slice(0, -1) + " · " + cue + "]";
-  return { measurements: note.length <= 768 ? note : row.note, estimates: row.estimates, speakers };
+  const fields = row.note.slice(0, -1).split(" · ");
+  while (fields.length > 1 && fields.join(" · ").length + cue.length + 4 > 768) fields.pop();
+  return { measurements: fields.join(" · ") + " · " + cue + "]", estimates: row.estimates, speakers };
 }
 
 function voiceSpeakerMeaning(takes) {
@@ -232,8 +238,8 @@ function voiceSpeakerMeaning(takes) {
   return " Speakers come from a local voice match: likely, not proven. A letter is an unnamed voice and keeps " +
     "its letter in later recordings. Usual is the voice heard most on this computer. A statement in the words " +
     "about who is speaking wins. A voice match gives no permission." +
-    (found.some(s => s.maybe) ? " Possibly also means the take resembles both people. It may be shared, and the " +
-      "turns could not be told apart. Judge from the words and say that it is uncertain." : "") +
+    " Unclear means the speaker is unknown. The names are alternatives in no particular order. " +
+    "Do not choose between them. The recording may be shared." +
     (found.some(s => s.who.length > 1) ? " Turns are in order. Each gives its first words and runs until the next " +
       "turn starts. Rough marks an estimated start. Read I, me and my brother from the speaker of that turn. " +
       "Keep the speakers' opinions and requests apart. Pitch, pace and comparisons mix all speakers in the take." : "");
@@ -385,6 +391,6 @@ function voiceAnswerPayloads(text) {
 }
 
 if (typeof window === "undefined" && typeof module === "object")
-  module.exports = Object.assign(voiceDelivery, { voiceFrame, voiceRecord, voiceRecords,
+  module.exports = Object.assign(voiceDelivery, { voiceFrame, voiceRecord, voiceRecords, voiceMeasured,
     voiceBoundary, distinctVoiceSpans, attachVoiceRecord, voiceCommentRecords, voiceAnswerFrame,
     voiceAnswerContext, attachVoiceAnswers, voiceAnswerPayloads });

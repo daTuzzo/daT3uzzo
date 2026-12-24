@@ -21,7 +21,7 @@ def current(*, thread=None, message=None):
         result = json.loads(ws.recv(timeout=0.75))
         if result.get("note") and (result.get("estimates") or result.get("segments")):
             return {k: result[k] for k in ("sentLocal", "measurements", "estimates", "scope",
-                                           "segments", "source", "range", "take") if k in result}
+                                           "segments", "source", "range", "take", "speakers") if k in result}
         return result.get("note")
 
 

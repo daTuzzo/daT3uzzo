@@ -105,7 +105,7 @@ async def handler(ws, token):
                 if not await asyncio.to_thread(ready):
                     return
                 report = await asyncio.to_thread(train)
-        speaking, problem = msg.get("action") in ("voices", "voice.name", "voice.forget", "voice.was"), None
+        speaking, problem = msg.get("action") in ("voices", "voice.name", "voice.forget", "voice.was", "voice.undo"), None
         if msg.get("action") == "voices" and msg.get("on") is True:
             if _setting_up.locked():
                 return

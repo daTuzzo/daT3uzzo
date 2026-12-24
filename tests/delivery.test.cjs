@@ -289,15 +289,28 @@ test("one speaker is one short cue, and no report changes nothing", () => {
   }
 });
 
-test("a take that may be shared says so", () => {
+test("a legacy uncertain take gives neither person the lead", () => {
   const { remember, send } = fixture();
   remember("env:one", text, note, { quality: "estimated" }, {}, text, text.length, undefined, undefined,
     { value: { voices: [{ voice: "B", name: "Ben", percent: 100 }], maybe: { voice: "A", name: "Anna" } } });
   const { payload } = send(frame).payload.context.records[0];
-  assert.match(payload.measurements, / · speaker: Ben, possibly also Anna\]$/);
-  assert.equal(payload.speakers.maybe, "Anna");
-  assert.match(payload.meaning, /say that it is uncertain/);
-  assert.match(require("../web/lib/voice-display.js")(payload).join("\n"), /Possibly also Anna/);
+  assert.match(payload.measurements, / · speaker: unclear: Anna or Ben\]$/);
+  assert.equal(payload.speakers.who[0].speaker, "unclear: Anna or Ben");
+  assert.match(payload.meaning, /Do not choose/);
+  assert.match(require("../web/lib/voice-display.js")(payload).join("\n"), /Unclear: Anna or Ben/);
+});
+
+test("uncertainty survives long notes, measurements, turns and the voice panel", () => {
+  const { remember, send } = fixture();
+  const value = { voices: [{ voice: "?", candidates: ["Anna", "Ben"], percent: 60 }, heard.voices[1]],
+    turns: [{ voice: "?", starts: "Please compare" }, heard.turns[1]] };
+  remember("env:one", text, "[Voice cues · " + "x".repeat(730) + "]", { quality: "estimated" },
+    {}, text, text.length, undefined, undefined, { value });
+  const { payload } = send(frame).payload.context.records[0];
+  assert.match(payload.measurements, /unclear: Anna or Ben 60%/);
+  assert.ok(payload.measurements.length <= 768);
+  assert.equal(payload.speakers.turns[0].speaker, "unclear: Anna or Ben");
+  assert.match(require("../web/lib/voice-display.js")(payload).join("\n"), /Unclear: Anna or Ben: “Please compare/);
 });
 
 test("several takes in one draft keep their own speakers", () => {

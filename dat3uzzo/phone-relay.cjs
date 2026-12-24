@@ -3,6 +3,7 @@ const http = require("node:http");
 const { readFileSync } = require("node:fs");
 const { createHash } = require("node:crypto");
 const { phoneProfile, MAX_BODY, pcmPieces } = require("./phone-audio.cjs");
+const { voiceMeasured } = require("../web/lib/delivery.js");
 const { peer, phoneChat, attachChat } = require("./phone-chat.cjs");
 const { MAX_BYTES } = require("./phone-preview.cjs");
 
@@ -104,7 +105,7 @@ function relay(enabled, publish, upstream = 3773, align) {
     }
     let voices;
     function hear(body) {
-      if (!voices && body && align?.voices && enabled()) voices = align.voices(pcmPieces(body));
+      if (!voices && body && align?.voices && enabled()) voices = align.voices(pcmPieces(body), receivedAt);
       return voices;
     }
     function release() {
@@ -145,8 +146,14 @@ function relay(enabled, publish, upstream = 3773, align) {
               // A paired socket binds its own record. Avoid leaving an unclaimed
               // fallback that identical text in a different thread could pick up.
               if (!chat.active(id)) {
-                const { digest, note, estimates } = data;
-                publish({ digest, note, estimates, source: { device: "Mobile", microphone: "unknown" } });
+                const fallback = () => {
+                  if (!enabled() || chat.active(id)) return;
+                  const { measurements, estimates, speakers } = voiceMeasured(data);
+                  publish({ digest: data.digest, note: measurements, estimates, speakers,
+                    source: { device: "Mobile", microphone: "unknown" } });
+                };
+                if (data.who?.ready) data.who.ready.then(fallback).catch(() => {});
+                else fallback();
               }
               measured++;
             }
@@ -181,12 +188,12 @@ function phoneTiming(input, output) {
       else waiting.get(align)?.(words);
     } catch { /* optional timing */ }
   });
-  function voices(pieces) {
+  function voices(pieces, receivedAt = Date.now()) {
     const voice = ++sequence;
     let asked = false, dropped = false, first = true;
     if (output.writableNeedDrain) return { finish: async () => null, drop() {} };
     for (const pcm of pieces) {
-      output.write(JSON.stringify({ voice, first, pcm: pcm.toString("base64") }) + "\n");
+      output.write(JSON.stringify({ voice, first, receivedAt, pcm: pcm.toString("base64") }) + "\n");
       first = false;
     }
     return {
