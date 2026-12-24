@@ -429,7 +429,7 @@
             result = stream.finish(analysis.countWords(raw), endedAt, true);
             if (result?.accents?.length && result.span < 16)
               alignment = local?.align(raw, result.accents.map(p => p.i));
-            const heard = local?.voices(raw);
+            const heard = local?.voices(raw, sourceFor(key, history()).microphone);
             if (heard) {
               who = {};
               who.ready = heard.then(value => { who.value = value; }, () => {});
@@ -546,11 +546,13 @@
   });
 
   function voiceList(section, classes, voices, pending, update) {
-    if (!voices || (!voices.available && !voices.voices.length)) return;
+    if (!voices) return;
     const info = document.createElement("p");
     info.className = classes.rowDesc;
     info.textContent = "Tell speakers apart " + (voices.on ? "on" : "off") + ". Compares voiceprints on this computer " +
-      "and tells the model who said what. Voiceprints and audio are not sent.";
+      "and tells the model who said what. Voiceprints and audio are not sent." +
+      (voices.available ? "" : " Turning it on downloads about 150 MB once.") +
+      (voices.problem ? " " + voices.problem : "");
     const list = document.createElement("div");
     list.className = "flex flex-wrap items-center gap-2";
     section.append(info, list);
@@ -563,7 +565,7 @@
       b.addEventListener("click", click);
       parent.append(b);
     }
-    if (voices.available) button(voices.on ? "Stop telling speakers apart" : "Tell speakers apart",
+    button(voices.on ? "Stop telling speakers apart" : "Tell speakers apart",
       () => update({ action: "voices", on: !voices.on }));
     for (const voice of voices.voices) {
       const item = document.createElement("div");
@@ -586,6 +588,19 @@
       button("Forget", () => update({ action: "voice.forget", voice: voice.id }), item);
       section.append(item);
     }
+    if (voices.last && voices.voices.length > 1) {
+      const said = voices.voices.find(v => v.id === voices.last.voice);
+      const ask = document.createElement("div");
+      ask.className = list.className;
+      const text = document.createElement("span");
+      text.className = classes.rowDesc;
+      text.textContent = "The " + voices.last.at + " recording had one speaker, heard as " +
+        (said ? said.name || "voice " + said.id : "an unclear voice") + ". It was:";
+      ask.append(text);
+      for (const voice of voices.voices)
+        button(voice.name || "Voice " + voice.id, () => update({ action: "voice.was", voice: voice.id }), ask);
+      section.append(ask);
+    }
   }
 
   function settings(row, classes) {
@@ -597,10 +612,13 @@
       if (pending) return;
       pending = true;
       if (request.action === "train") status = "Training locally on the GPU";
+      if (request.action === "voices" && request.on) status = "Setting up speakers. The first time can take a few minutes";
       draw(confirming);
       try {
         if (!saved || await saved) archive = await helper.control(request);
         if (request.action === "label") status = request.label ? "Last dictation labelled" : "Label removed";
+        if (request.action === "voices") status = archive.voices.on ? "Speakers on" : "Speakers off";
+        if (request.action === "voice.was") status = "Voice corrected";
         if (request.action === "erase") { lastNote = ""; status = "Archive erased"; }
         if (request.action === "train") {
           const check = archive.report;

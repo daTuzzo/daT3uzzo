@@ -11,8 +11,11 @@ import json
 import os
 import re
 import tempfile
+import subprocess
 import threading
+import time
 import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from functools import lru_cache
@@ -22,6 +25,8 @@ from . import config
 MODEL = "nemo_en_titanet_small.onnx"
 MODEL_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/" + MODEL)
 MODEL_SHA256 = "ad4a1802485d8b34c722d2a9d04249662f2ece5d28a7a039063ca22f515a789e"
+WORDS_URL = "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
+WORDS_SHA256 = "30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498"
 RATE = 16000
 FRAME = 480
 WINDOW, HOP = 1.6, 0.8
@@ -30,7 +35,7 @@ MIN_WINDOWS = 4         # an unknown second voice needs about 3 s of speech
 MIN_SECONDS = 2.5       # less actual sound than this is reported, but not saved as a person
 SPLIT = 0.5             # two groups closer than this are one person
 MATCH, NEW = 0.45, 0.35  # between the two, the voice stays unclear
-MAX_VOICES, MAX_TURNS = 12, 40
+MAX_VOICES, MAX_TURNS, MAX_MICS = 12, 40, 6
 WORD = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
 
 executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voices")
@@ -68,10 +73,11 @@ def _read():
     try:
         data = json.loads(_file().read_text(encoding="utf-8"))
         if isinstance(data.get("voices"), list):
-            return {"on": data.get("on") is True, "next": int(data.get("next", 0)), "voices": data["voices"]}
+            return {"on": data.get("on") is True, "next": int(data.get("next", 0)), "voices": data["voices"],
+                    "last": data.get("last")}
     except (OSError, ValueError, AttributeError, TypeError):
         pass
-    return {"on": False, "next": 0, "voices": []}
+    return {"on": False, "next": 0, "voices": [], "last": None}
 
 
 def _write(data):
@@ -94,8 +100,10 @@ def active():
 def summary():
     """For the settings page. Voiceprints stay in the file."""
     data = _read()
-    usual = _usual(data["voices"])
-    return {"available": available(), "on": data["on"], "voices": [
+    usual, last = _usual(data["voices"]), data["last"]
+    return {"available": available(), "on": data["on"],
+            "last": last and {"voice": last["voice"], "at": time.strftime("%H:%M", time.localtime(last["at"])),
+                              "seconds": round(last["seconds"])}, "voices": [
         {"id": v["id"], "name": v.get("name"), "usual": v is usual, "takes": v["takes"],
          "minutes": round(v["seconds"] / 60, 1)} for v in data["voices"]]}
 
@@ -106,21 +114,47 @@ def control(msg):
         action = msg["action"]
         if action == "voices" and type(msg.get("on")) is bool:
             data["on"] = msg["on"]
-        elif action in ("voice.name", "voice.forget"):
+        elif action in ("voice.name", "voice.forget", "voice.was"):
             voice = next((v for v in data["voices"] if v["id"] == msg.get("voice")), None)
             if voice is None:
                 raise ValueError("Unknown voice")
             if action == "voice.forget":
                 data["voices"].remove(voice)
+                data["last"] = None
+            elif action == "voice.was":
+                _correct(data, voice)
             else:
                 # The name goes into chat context, so keep it to a plain label.
                 name = " ".join(re.sub(r"[^\w '’.-]", " ", str(msg.get("name") or "")).split())[:32]
                 voice["name"] = name or None
         elif action == "erase":
-            data.update(voices=[], next=0)
+            data.update(voices=[], next=0, last=None)
         else:
             raise ValueError("Unknown action")
         _write(data)
+
+
+def _correct(data, voice):
+    """The person says who the last recording was. Undo a wrong match, then learn the right one."""
+    import numpy as np
+    last = data["last"]
+    if not last:
+        raise ValueError("No recording to correct")
+    before = last["before"]
+    if before and last["voice"] != voice["id"]:
+        for n, saved in enumerate(data["voices"]):
+            if saved["id"] == before["id"]:
+                if before["prints"]:
+                    data["voices"][n] = before
+                else:
+                    data["voices"].remove(saved)
+                break
+    if last["voice"] != voice["id"] or voice["prints"] == (before or {}).get("prints"):
+        _blend(voice, last["kind"], np.array(last["print"]), last["seconds"])
+        if last["voice"] != voice["id"]:
+            voice["takes"] += 1
+            voice["seconds"] += last["seconds"]
+    data["last"] = None
 
 
 def _usual(voices):
@@ -300,6 +334,36 @@ def _turns(scan, labels):
     return turns
 
 
+def _heard(voice, kind):
+    return voice.get("heard", {}).get(kind, voice["seconds"] if kind in voice["prints"] else 0.0)
+
+
+def _teaches(voice, kind, best, second, spoken, people, rivals):
+    """Whether a matched part is clean enough to update a voiceprint."""
+    if kind in voice["prints"]:
+        enough = _heard(voice, kind) >= 45
+        # Without a voiceprint of the others on this microphone, a mix of two people is hard to spot.
+        if enough and any(kind not in v["prints"] for v in rivals):
+            return False
+        # On a microphone it knows, a voice scores high. A part that mixes two people scores lower,
+        # or resembles the other person too.
+        return best >= (0.75 if enough else MATCH) and best - second >= 0.25
+    # The first take on a new microphone. One microphone makes different people sound more alike,
+    # so somebody who already has a voiceprint on it scores close behind.
+    return people == 1 and spoken >= 8 and best >= 0.55 and best - second >= 0.08
+
+
+def _blend(voice, kind, center, spoken):
+    """Desktop, phone and every desktop microphone keep their own running average."""
+    import numpy as np
+    old, heard = voice["prints"].get(kind), _heard(voice, kind)
+    mean = center * spoken + (np.array(old) * min(heard, 300.0) if old else 0)
+    voice["prints"][kind] = [round(float(x), 5) for x in _unit(mean)]
+    voice.setdefault("heard", {})[kind] = round(heard + spoken, 1)
+    for extra in [k for k in voice["prints"] if k not in ("desktop", "phone", kind)][:-MAX_MICS]:
+        del voice["prints"][extra]
+
+
 def identify(scan, kind, learn=True):
     """Name the voices of one take and remember them. Returns voices and turns, or None."""
     import numpy as np
@@ -311,7 +375,7 @@ def identify(scan, kind, learn=True):
         data = _read()
         saved = data["voices"]
         labels = segment(E, saved)
-        found, taken, fit = {}, set(), []
+        found, taken, fit, saved_before = {}, set(), [], list(saved)
         for label in sorted(set(labels.tolist()), key=lambda k: -seconds[labels == k].sum()):
             own = labels == label
             center, spoken = _unit(E[own].mean(0)), float(seconds[own].sum())
@@ -327,17 +391,19 @@ def identify(scan, kind, learn=True):
                 data["next"] += 1
                 saved.append(voice)
             if voice is not None and learn:
-                # A part that also resembles somebody else may still mix two people. Do not learn from it.
-                clear = best >= (0.55 if voice["seconds"] >= 30 else MATCH) and best - second >= 0.25
-                if own.sum() >= MIN_WINDOWS and (clear or not voice["prints"]):
-                    # Desktop and phone microphones differ, so each keeps its own running average.
-                    old = voice["prints"].get(kind)
-                    weight = min(voice["seconds"], 300.0) if old else 0.0
-                    mean = center * spoken + (np.array(old) * weight if old else 0)
-                    voice["prints"][kind] = [round(float(x), 5) for x in _unit(mean)]
+                before = json.loads(json.dumps(voice))
+                rivals = [v for v in saved if v is not voice and (v.get("name") or v["seconds"] >= 30)]
+                if own.sum() >= MIN_WINDOWS and (not voice["prints"] or _teaches(
+                        voice, kind, best, second, spoken, len(set(labels.tolist())), rivals)):
+                    _blend(voice, kind, center, spoken)
                 if voice["id"] not in taken:
                     voice["takes"] += 1
                 voice["seconds"] += spoken
+            if learn and own.all() and own.sum() >= MIN_WINDOWS:
+                # Kept until the next take, so the person can say who this was.
+                data["last"] = {"kind": kind, "print": [round(float(x), 5) for x in center], "seconds": spoken,
+                                "voice": voice["id"] if voice else None, "at": time.time(),
+                                "before": before if voice else None}
             if voice is not None:
                 taken.add(voice["id"])
             found[label] = voice
@@ -370,7 +436,12 @@ def identify(scan, kind, learn=True):
                            **({"usual": True} if voice is not None and voice is usual else {})})
     for v in voices:
         v["percent"] = round(100 * v.pop("share"))
-    return {"voices": voices, "turns": turns, "fit": " | ".join(fit)}
+    result = {"voices": voices, "turns": turns, "fit": " | ".join(fit)}
+    # One voice that also resembles somebody else can be a mix of both that the decoder missed.
+    if len(voices) == 1 and len(scores) > 1 and scores[1][0] >= MATCH and scores[0][0] < 0.8:
+        other = saved_before[scores[1][1]]
+        result["maybe"] = {"voice": other["id"], **({"name": other["name"]} if other.get("name") else {})}
+    return result
 
 
 # --- turns to words ---------------------------------------------------------------------------
@@ -451,7 +522,7 @@ def report(raw, scan, kind, timings=None, recognize=None, learn=True):
     if not take:
         return None
     turns = take["turns"]
-    result = {"voices": take["voices"], "fit": take["fit"]}
+    result = {k: take[k] for k in ("voices", "fit", "maybe") if k in take}
     if len(turns) > 1:
         result["changes"] = len(turns) - 1
 
@@ -478,11 +549,59 @@ def recognizer(model, raw, pcm):
 
 # --- command line -----------------------------------------------------------------------------
 
+def _download(url, sha256):
+    data = urllib.request.urlopen(url, timeout=120).read()
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError("A downloaded voice model does not match its checksum.")
+    return data
+
+
 def install():
-    data = urllib.request.urlopen(MODEL_URL, timeout=60).read()
-    if hashlib.sha256(data).hexdigest() != MODEL_SHA256:
-        raise ValueError("The downloaded voice model does not match its checksum.")
-    model_path().write_bytes(data)
+    model_path().write_bytes(_download(MODEL_URL, MODEL_SHA256))
+
+
+def _packages(needed):
+    """Install missing optional packages into the helper's own environment."""
+    from importlib import invalidate_caches
+    from importlib.util import find_spec
+    from .updater import _venv_python
+    missing = [spec for module, spec in needed.items() if not find_spec(module)]
+    if not missing:
+        return
+    python = _venv_python(config.PROJECT_ROOT)
+    if python is None:
+        raise ValueError("No Python environment to install into.")
+    subprocess.run([str(python), "-m", "pip", "install", "--prefer-binary", *missing], check=True, timeout=600,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    invalidate_caches()
+
+
+def setup():
+    """Everything one click needs. Returns a sentence for the settings page when a part is missing."""
+    from . import voice_input, voice_store
+    try:
+        _packages({"numpy": "numpy", "sherpa_onnx": "sherpa-onnx==2.0.4"})
+        if not model_path().is_file():
+            install()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "Could not install the voice model. Check the connection and try again."
+    try:
+        _packages({"vosk": "vosk==0.3.45", "pocketsphinx": "pocketsphinx==5.0.4"})
+        if not (config.data_dir() / voice_store.MODEL_NAME / "am" / "final.mdl").is_file():
+            archive = config.data_dir() / (voice_store.MODEL_NAME + ".zip")
+            archive.write_bytes(_download(WORDS_URL, WORDS_SHA256))
+            try:
+                with zipfile.ZipFile(archive) as file:
+                    file.extractall(config.data_dir())
+            finally:
+                archive.unlink()
+        if voice_input.available():
+            voice_store.control({"action": "timing", "on": True})
+            return None
+    except (OSError, ValueError, zipfile.BadZipFile, subprocess.SubprocessError):
+        pass
+    return "Word timing is not available on this computer, so a turn starts at the nearest sentence."
 
 
 def learn(limit):
@@ -509,9 +628,12 @@ def main():
     naming.add_argument("voice")
     naming.add_argument("name", nargs="*")
     sub.add_parser("forget").add_argument("voice")
+    sub.add_parser("was").add_argument("voice")
     args = parser.parse_args()
     if args.action == "install":
-        install()
+        print(setup() or "Ready.")
+    elif args.action == "was":
+        control({"action": "voice.was", "voice": args.voice})
     elif args.action in ("on", "off"):
         control({"action": "voices", "on": args.action == "on"})
     elif args.action == "learn":

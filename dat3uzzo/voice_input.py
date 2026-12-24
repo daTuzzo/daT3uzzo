@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
@@ -16,6 +17,7 @@ from . import config, ui, voice_alignment, voice_context, voice_speakers, voice_
 
 _decoder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dictation")
 _training = asyncio.Lock()
+_setting_up = asyncio.Lock()
 log = logging.getLogger("dat3uzzo")
 active_captures = 0
 
@@ -50,6 +52,11 @@ def _model():
     import vosk
     vosk.SetLogLevel(-1)
     return vosk.Model(str(config.data_dir() / voice_store.MODEL_NAME))
+
+
+def desktop_kind(mic):
+    """Each desktop microphone colours a voice in its own way, so it gets its own voiceprint."""
+    return "desktop " + mic if isinstance(mic, str) and re.fullmatch(r"Mic [A-F0-9]{6}", mic) else "desktop"
 
 
 def available():
@@ -98,7 +105,12 @@ async def handler(ws, token):
                 if not await asyncio.to_thread(ready):
                     return
                 report = await asyncio.to_thread(train)
-        speaking = msg.get("action") in ("voices", "voice.name", "voice.forget")
+        speaking, problem = msg.get("action") in ("voices", "voice.name", "voice.forget", "voice.was"), None
+        if msg.get("action") == "voices" and msg.get("on") is True:
+            if _setting_up.locked():
+                return
+            async with _setting_up:
+                problem = await asyncio.to_thread(voice_speakers.setup)
         if speaking:
             await asyncio.to_thread(voice_speakers.control, msg)
         state = await asyncio.to_thread(voice_store.control,
@@ -108,7 +120,7 @@ async def handler(ws, token):
             await asyncio.to_thread(voice_speakers.control, msg)
         if not capture:
             state.update(canTrain=await asyncio.to_thread(ready), report=report,
-                         voices=await asyncio.to_thread(voice_speakers.summary))
+                         voices=dict(await asyncio.to_thread(voice_speakers.summary), problem=problem))
         timing = state["timing"] and available()
         from importlib.util import find_spec
         align = timing and find_spec("pocketsphinx") is not None
@@ -167,7 +179,7 @@ async def handler(ws, token):
                         try:
                             speakers = await asyncio.get_running_loop().run_in_executor(
                                 voice_speakers.executor, voice_speakers.report, data.get("raw"), scanner,
-                                "desktop", timings)
+                                desktop_kind(data.get("mic")), timings)
                             fit = (speakers or {}).pop("fit", "")
                             log.info("desktop speakers: %.0f s of audio, %s, closest saved voices %s", length / 32000,
                                      " ".join(f"{v['voice']}={v['percent']}%" for v in (speakers or {}).get("voices", []))

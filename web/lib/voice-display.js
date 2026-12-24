@@ -68,6 +68,7 @@ function takeLines(p, scope) {
   if (who.length) {
     lines.push("", who.length === 1 ? "Speaker" : who.length + " speakers");
     for (const w of who) line(cap(w.speaker), who.length > 1 ? w.percent + "%" : w.usual ? "usual voice" : "other voice");
+    if (plain(p.speakers.maybe)) lines.push("Possibly also " + p.speakers.maybe);
     const turns = (Array.isArray(p.speakers.turns) ? p.speakers.turns : []).slice(0, 40)
       .filter(t => plain(t?.speaker) && typeof t.starts === "string");
     if (turns.length > 1) {

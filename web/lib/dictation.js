@@ -9,7 +9,8 @@ function voiceHelper() {
   function open(request, receive, failed) {
     const socket = new WebSocket("ws://127.0.0.1:" + config.port + "/dictation");
     let ready = false;
-    const timeout = setTimeout(() => socket.close(), request.action === "train" ? 125000 : 5000);
+    const timeout = setTimeout(() => socket.close(), request.action === "train" ? 125000 :
+      request.action === "voices" && request.on ? 1500000 : 5000);
     socket.onopen = () => {
       socket.send(config.token);
       socket.send(JSON.stringify(request));
@@ -108,10 +109,10 @@ function voiceHelper() {
           return result;
         }
       },
-      voices(raw) {
+      voices(raw, mic) {
         if (!complete && stopped && state?.voices && !heard && raw.length <= 60000) {
           const result = new Promise(done => { heard = done; });
-          send(JSON.stringify({ action: "voices", raw }));
+          send(JSON.stringify({ action: "voices", raw, mic }));
           return result;
         }
       },
