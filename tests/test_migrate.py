@@ -8,7 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -18,6 +18,7 @@ from dat3uzzo import client_patch as cp
 from dat3uzzo import config, desktop, migrate, patcher
 from tests.test_client_patch import NATIVE, make_archive, server_files
 from tests.test_desktop import PAGE, make_asar, make_exe
+from tests.tts_fakes import LocalServer
 
 V = "0.1.12-nightly.20261123.5151"
 TOKEN = "f" * 48
@@ -226,7 +227,7 @@ class OldHelper(unittest.TestCase):
                 pass
 
         self.state = state
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = LocalServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.port = mock.patch.object(config, "PORT", self.server.server_address[1])
         self.port.start()
