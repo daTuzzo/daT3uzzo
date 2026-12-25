@@ -176,6 +176,17 @@ class Discovery(FrontendBase):
         sources = frontend.find_sources(platform="win32", env={"LOCALAPPDATA": str(self.appdata)})
         self.assertEqual((sources[0].channel, sources[0].version), ("Stable", "0.1.16"))
 
+    def test_archive_header_is_parsed_once_until_the_file_changes(self):
+        asar = self.root / "server.asar"
+        make_client_asar(asar, version="1.0.0")
+        os.utime(asar, ns=(1, 1))
+        with mock.patch.object(frontend.json, "loads", wraps=json.loads) as loads:
+            frontend.read_asar_header(asar)
+            frontend.read_asar_header(asar)
+            self.assertEqual(loads.call_count, 1)
+        make_client_asar(asar, version="2.0.0")  # same size, new mtime: an app update
+        self.assertEqual(frontend.asar_version(asar), "2.0.0")
+
     def test_macos_finds_app_bundle_in_system_and_user_applications(self):
         sys_apps = self.root / "Applications"
         user_apps = self.root / "home" / "Applications"
