@@ -252,6 +252,8 @@ class Recorder(unittest.IsolatedAsyncioTestCase):
     def test_system_audio_needs_no_loopback_device(self):
         self.native("assert args == ['audio']\n"
                     "sys.stdout.buffer.write(b'\\x01\\x02' * 800 + b'\\x03'); sys.stdout.flush()\n"
+                    # The pause lets the recorder read half a sample first.
+                    "time.sleep(.2)\n"
                     "sys.stdout.buffer.write(b'\\x04'); sys.stdout.flush()\n"
                     "open(__file__ + '.sent', 'w').close(); time.sleep(30)")
         sent = self.root / "capture-fake.sent"
