@@ -4,12 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 5 * * 1"  # Mondays, on an Apple silicon Mac
 
 permissions:
   contents: read
 
 concurrency:
-  group: tests-${{ github.ref }}
+  group: tests-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -25,8 +27,9 @@ jobs:
             python: "3.12"
           - os: ubuntu-latest
             python: "3.11"
-          # GitHub often has no free arm64 macOS runner and cancels the job after 15 minutes (#39).
-          - os: macos-26-intel
+          # GitHub often has no free Apple silicon runner and cancels the job after 15 minutes (#39).
+          # So pushes use an Intel Mac, and the weekly run uses Apple silicon.
+          - os: ${{ github.event_name == 'schedule' && 'macos-latest' || 'macos-26-intel' }}
             python: "3.12"
     steps:
       - uses: actions/checkout@v4
