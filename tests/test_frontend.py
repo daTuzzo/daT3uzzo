@@ -181,10 +181,13 @@ class Discovery(FrontendBase):
         make_client_asar(asar, version="1.0.0")
         os.utime(asar, ns=(1, 1))
         with mock.patch.object(frontend.json, "loads", wraps=json.loads) as loads:
-            frontend.read_asar_header(asar)
+            before = frontend.read_asar_header(asar)
             frontend.read_asar_header(asar)
             self.assertEqual(loads.call_count, 1)
+        size = asar.stat().st_size
         make_client_asar(asar, version="2.0.0")  # same size, new mtime: an app update
+        self.assertEqual(asar.stat().st_size, size)
+        self.assertNotEqual(frontend.read_asar_header(asar), before)
         self.assertEqual(frontend.asar_version(asar), "2.0.0")
 
     def test_macos_finds_app_bundle_in_system_and_user_applications(self):
