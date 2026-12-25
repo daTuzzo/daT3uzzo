@@ -7,6 +7,7 @@ encoding and a short pause between chunks, as a streaming service sends it. Ever
 from __future__ import annotations
 
 import json
+import socketserver
 import threading
 import time
 from dataclasses import dataclass, field
@@ -38,6 +39,13 @@ class Req:
 
 def json_reply(payload, status: int = 200) -> Reply:
     return Reply(status, {"Content-Type": "application/json"}, [json.dumps(payload).encode()])
+
+
+class LocalServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer also looks up the host name of 127.0.0.1. On a macOS CI runner that takes 35 s.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
 
 
 class FakeService:
@@ -85,7 +93,7 @@ class FakeService:
 
             do_GET = do_POST = _serve
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = LocalServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
 
     @property

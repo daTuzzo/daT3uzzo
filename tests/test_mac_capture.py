@@ -252,13 +252,16 @@ class Recorder(unittest.IsolatedAsyncioTestCase):
     def test_system_audio_needs_no_loopback_device(self):
         self.native("assert args == ['audio']\n"
                     "sys.stdout.buffer.write(b'\\x01\\x02' * 800 + b'\\x03'); sys.stdout.flush()\n"
-                    "sys.stdout.buffer.write(b'\\x04'); sys.stdout.flush(); time.sleep(30)")
+                    "sys.stdout.buffer.write(b'\\x04'); sys.stdout.flush()\n"
+                    "open(__file__ + '.sent', 'w').close(); time.sleep(30)")
+        sent = self.root / "capture-fake.sent"
         with patch.object(recorder, "macos_loopback_device") as loopback:
             # A start in the future keeps the bytes in place. The time alignment pads only real gaps.
             with recorder.system_track(self.root, time.monotonic() + 60):
                 deadline = time.monotonic() + 5
-                while (self.root / "System.pcm").stat().st_size < 1602 and time.monotonic() < deadline:
+                while not sent.exists() and time.monotonic() < deadline:
                     time.sleep(.05)
+        self.assertTrue(sent.exists(), "the fake helper did not send its audio")
         loopback.assert_not_called()
         self.assertEqual((self.root / "System.pcm").read_bytes(), b"\x01\x02" * 800 + b"\x03\x04")
 
