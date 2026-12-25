@@ -25,7 +25,8 @@ jobs:
             python: "3.12"
           - os: ubuntu-latest
             python: "3.11"
-          - os: macos-latest
+          # GitHub often has no free arm64 macOS runner and cancels the job after 15 minutes (#39).
+          - os: macos-26-intel
             python: "3.12"
     steps:
       - uses: actions/checkout@v4
