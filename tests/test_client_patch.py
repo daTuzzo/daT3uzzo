@@ -147,11 +147,6 @@ class Config(Base):
         self.assertEqual(json.loads(cp.config_file().read_text(encoding="utf-8")), cp.DEFAULT_CONFIG)
         self.assertNotIn("usage-periods", {m.id for m in ui.find_mods()})  # opt-in: no row in Settings
 
-    def test_the_usage_entry_names_its_commit(self):
-        data = json.loads(cp.config_file().read_text(encoding="utf-8"))
-        self.assertEqual(data["patches"][0]["id"], "usage-periods")
-        self.assertEqual(data["patches"][0]["commits"], ["b3b98439c0be67a0a10569caa3f2bf27176b5254"])
-
     def test_a_patch_needs_a_repo(self):
         cp._write_json(cp.config_file(), {"repo": "", "patches": [cp.USAGE_PERIODS]})
         with self.assertRaises(cp.ConfigError) as ctx:

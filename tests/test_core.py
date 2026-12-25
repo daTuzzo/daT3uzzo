@@ -1,5 +1,8 @@
 """Unit tests: code cleanup, number spelling, and the index.html patcher. Run: python -m unittest -v"""
+import json
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -97,6 +100,28 @@ class Patcher(unittest.TestCase):
         self.assertEqual(text.count(patcher.START), 1)
         self.assertIn("b" * 48, text)
         self.assertNotIn("a" * 48, text)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_the_block_loads_the_add_ons_and_tries_again_when_the_helper_starts_late(self):
+        script = patcher.loader_block(47613, "a" * 48).removeprefix(patcher.START + "<script>")
+        script = script.removesuffix("</script>" + patcher.END)
+        page = """
+            const asked = [], waits = [], ran = [];
+            globalThis.window = {};
+            globalThis.document = { createElement: () => ({}), head: { appendChild: s => ran.push(s.textContent) } };
+            globalThis.setTimeout = (again, ms) => { waits.push(ms); again(); };
+            globalThis.fetch = async (url, options) => {
+                asked.push([url, options.cache]);
+                if (asked.length < 3) throw new Error("the helper is not up yet");
+                return { ok: true, text: async () => "ADD-ONS" };
+            };
+            """ + script + """
+            setImmediate(() => console.log(JSON.stringify({ page: window.__DAT3UZZO__, asked, waits, ran })));
+            """
+        out = subprocess.run(["node", "-e", page], capture_output=True, text=True, check=True, timeout=30).stdout
+        self.assertEqual(json.loads(out), {"page": {"port": 47613, "token": "a" * 48},
+                                           "asked": [["http://127.0.0.1:47613/dat3uzzo.js", "no-store"]] * 3,
+                                           "waits": [2000, 4000], "ran": ["ADD-ONS"]})
 
     def test_updater_staging_folder_is_left_alone(self):
         staging = self.home / "runtime/versions/.staging-AbC/client/index.html"

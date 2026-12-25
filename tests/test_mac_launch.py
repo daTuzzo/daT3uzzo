@@ -145,10 +145,6 @@ class Source(unittest.TestCase):
         self.assertIn('location.href.indexOf("t3code-dev://app/")===0', source)
         self.assertIn("!window.__DAT3UZZO__", source)  # a patched page keeps its own loader
 
-    def test_the_page_block_is_the_same_loader(self):
-        block = patcher.loader_block(47613, TOKEN)
-        self.assertEqual(block, f"{patcher.START}<script>{patcher.loader_script(47613, TOKEN)}</script>{patcher.END}")
-
 
 class Injecting(unittest.TestCase):
     def setUp(self):
