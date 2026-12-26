@@ -5,6 +5,7 @@ import json
 import os
 import struct
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -722,6 +723,15 @@ class AfterUpdate(Base):
         self.started = self.t - 30
         self.windows = 1
 
+    def first_tick(self, pilot) -> dict:
+        """The check that starts a build. The build ends only after it, as a real build of minutes does."""
+        checked = threading.Event()
+        pilot.builder = lambda *a, **kw: checked.wait(5) and self.stub_build(*a, **kw)
+        result = pilot.tick()
+        checked.set()
+        pilot.build_thread.join(5)
+        return result
+
     def test_one_restart_right_after_an_update(self):
         self.updated_to(V3)
         pilot = self.pilot()
@@ -771,9 +781,8 @@ class AfterUpdate(Base):
     def test_not_staged_yet_builds_then_restarts_within_15_minutes(self):
         self.updated_to(V3, staged=False)
         pilot = self.pilot()
-        first = pilot.tick()
+        first = self.first_tick(pilot)
         self.assertIn("When the patch is built, the helper restarts T3 Code once", first["usage-periods"]["text"])
-        pilot.build_thread.join(5)
         self.t += 240
         self.tick(pilot)
         self.assertEqual(self.built, [V3])
@@ -782,8 +791,7 @@ class AfterUpdate(Base):
     def test_after_15_minutes_it_waits_for_the_next_restart(self):
         self.updated_to(V3, staged=False)
         pilot = self.pilot()
-        pilot.tick()
-        pilot.build_thread.join(5)
+        self.first_tick(pilot)
         self.t = self.started + cp.UPDATE_WINDOW + 1
         self.tick(pilot)
         self.assertFalse(pilot.auto_restart_due)
