@@ -4,6 +4,7 @@ import base64
 import faulthandler
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -291,6 +292,14 @@ class RealBuild(unittest.TestCase):
         proc = subprocess.run([str(exe), "nonsense"], capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("usage: capture", proc.stderr)
+
+    @unittest.skipIf(platform.machine() == "arm64", "the build above is for Apple silicon already")
+    def test_the_swift_source_also_compiles_for_apple_silicon(self):
+        # CI builds on an Intel Mac (#39). This also checks the oldest macOS that the recorder supports.
+        target = "arm64-apple-macosx" + ".".join(map(str, mac_capture.MIN_MACOS))
+        proc = subprocess.run([*mac_capture.compiler(), "-typecheck", "-swift-version", "5", "-target", target,
+                               str(mac_capture.SOURCE)], capture_output=True, text=True, timeout=240)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
 
 
 if __name__ == "__main__":
