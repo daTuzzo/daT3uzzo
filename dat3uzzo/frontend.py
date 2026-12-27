@@ -146,10 +146,18 @@ def is_active_in_t3(dest: Path | None = None, t3_home: Path | None = None) -> bo
 
 # ---------------------------------------------------------------- ASAR reading
 
+_HEADERS: dict[Path, tuple[tuple[int, int], tuple[dict, int]]] = {}  # the watcher asks every 2 s
+
+
 def read_asar_header(asar: Path) -> tuple[dict, int]:
-    """Return (header_json, data_base_offset) for an Electron ASAR archive."""
+    """Return (header_json, data_base_offset) for an Electron ASAR archive. Cached until size or mtime change."""
     try:
         with asar.open("rb") as f:
+            st = os.fstat(f.fileno())
+            key = (st.st_mtime_ns, st.st_size)
+            cached = _HEADERS.get(asar)
+            if cached and cached[0] == key:
+                return cached[1]
             head = f.read(16)
             if len(head) < 16:
                 raise FrontendError(f"archive is too short: {asar}")
@@ -165,6 +173,9 @@ def read_asar_header(asar: Path) -> tuple[dict, int]:
         raise FrontendError(f"cannot read archive {asar}: {e}") from None
     if not isinstance(header, dict) or not isinstance(header.get("files"), dict):
         raise FrontendError(f"invalid archive header: {asar}")
+    if len(_HEADERS) >= 8:
+        _HEADERS.clear()
+    _HEADERS[asar] = key, (header, 8 + header_size)
     return header, 8 + header_size
 
 
