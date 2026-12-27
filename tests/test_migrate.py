@@ -127,7 +127,8 @@ class Migration(unittest.TestCase):
         self.assertEqual(json.loads((new / "ui.json").read_text(encoding="utf-8"))["mods"], {"t3-read-aloud": False})
         self.assertEqual((new / "dat3uzzo.log").read_text(encoding="utf-8"), "old log\n")
         self.assertTrue((new / "cache" / "ab" / "abcd.t3ra").is_file())
-        self.assertEqual(cp.load_config()["patches"][0]["id"], "usage-periods")
+        self.assertEqual(json.loads(cp.config_file().read_text())["patches"], [cp.USAGE_PERIODS])
+        self.assertEqual(cp.load_config()["patches"], [])  # superseded by the browser add-on
         self.assertFalse(self.link.exists())
         self.assertFalse(migrate.pending())
 

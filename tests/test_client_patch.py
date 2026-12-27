@@ -78,6 +78,8 @@ class Base(unittest.TestCase):
         self.asar = self.install / "resources" / "server.asar"
         make_archive(self.asar, server_files(V1) | ORIGINAL_CLIENT, {NATIVE})
         self.patches = [mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.root)}),
+                        # Exercise the original client patch on a pre-browser-add-on installation.
+                        mock.patch.object(ui, "web_dir", return_value=self.root / "web"),
                         mock.patch.object(cp, "launch"),
                         mock.patch.object(cp.desktop, "PATCH_DESKTOP", True)]  # the fake install, any system
         for p in self.patches:

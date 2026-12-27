@@ -1,7 +1,7 @@
 """Client patches: rebuilt T3 Code page files inside the desktop app's resources/server.asar.
 
-A client patch is one or more T3 Code commits that change the web client, for example the Usage page
-(usage-periods). %LOCALAPPDATA%\\dat3uzzo\\client-patches.json lists them, each with the daT3uzzo
+A client patch is one or more T3 Code commits that change the web client.
+%LOCALAPPDATA%\\dat3uzzo\\client-patches.json lists them, each with the daT3uzzo
 add-on id whose switch controls it. The helper's autopilot (Autopilot, started by watch()) does the
 rest with no manual step:
 - It builds a staged archive for the installed T3 Code version (client_build.py): the installed
@@ -68,7 +68,7 @@ log = logging.getLogger("dat3uzzo.client")
 Lister = Callable[[], Iterable[tuple[int, str]]]
 
 # Client patches are optional: they need git, node and a clone of T3 Code's repo (README). So a new
-# install starts with none, and the person adds entries such as USAGE_PERIODS to client-patches.json.
+# install starts with none. The two original patches now ship as independent browser add-ons.
 DEFAULT_CONFIG = {"repo": "", "patches": []}
 USAGE_PERIODS = {
     "id": "usage-periods",
@@ -78,6 +78,10 @@ USAGE_PERIODS = {
             "A change needs a T3 Code restart.",
     "commits": ["b3b98439c0be67a0a10569caa3f2bf27176b5254"],  # on github.com/daTuzzo/t3code
     "remote": "fork",
+}
+REPLACED_COMMITS = {
+    USAGE_PERIODS["id"]: USAGE_PERIODS["commits"],
+    "lineage-new-agent-visible": ["5426a1c5c64d047ffe8a9153ddca856386969918"],
 }
 
 
@@ -191,7 +195,7 @@ def config_file() -> Path:
 
 
 def load_config() -> dict:
-    """The patch list. A missing file is created with today's patch, so the autopilot starts with it."""
+    """Read the effective patch list without rewriting the user's original registrations."""
     path = config_file()
     if not path.exists():
         _write_json(path, DEFAULT_CONFIG)
@@ -213,6 +217,13 @@ def load_config() -> dict:
                         and all(isinstance(c, str) and re.fullmatch(r"[0-9a-f]{7,40}", c) for c in commits))
         if not good_commits and not (isinstance(branch, str) and branch):
             raise ConfigError(f"{path.name}: {entry['id']} needs \"commits\" (a list of SHAs) or a \"branch\"")
+    # Keep user branches and modified commit sets. A downgrade still sees the original file.
+    data["patches"] = [
+        p for p in data["patches"]
+        if p.get("branch") or p["id"] not in REPLACED_COMMITS
+        or p.get("commits") != REPLACED_COMMITS[p["id"]]
+        or not (ui.web_dir() / (p["id"] + ".js")).is_file()
+    ]
     data.setdefault("repo", DEFAULT_CONFIG["repo"])
     if data["patches"] and not (isinstance(data["repo"], str) and data["repo"].strip()):
         raise ConfigError(f"{path.name} needs \"repo\": the folder of a git clone of github.com/pingdotgg/t3code")

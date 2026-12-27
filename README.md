@@ -19,7 +19,10 @@ Both screenshots come from the stand-in test page in `eval/`, with made-up text.
 | **Screen recorder** (`screen-recorder`) | desktop or browser, opt-in | Record a display or window and dictate a prompt. Send sends the message with the clip. Stop adds the clip to the draft for review. |
 | **Long dictation** (`long-dictation`) | desktop or browser | Split long microphone recordings into five-minute transcription requests, with or without video. |
 | **Voice cues** (`voice-cues`) | browser + helper, opt-in | Click the waveform beside Copy on a dictated message to see its measurements. Learns your usual pace and pitch locally. Can tell the people in one recording apart. Optional English word timing, recording archive and personal training. |
-| **Usage periods** (`usage-periods`) | client patch, optional | The Usage page with 180 days, 1 year and a custom range. Advanced: see [Client patches](#client-patches-advanced-optional). |
+| **Usage periods** (`usage-periods`) | browser | Under Usage > Cost or Tokens, choose 180 days, 365 days or Custom. On narrow screens open the current period. Limits always shows current values. |
+| **Lineage** (`lineage-new-agent-visible`) | browser | Keeps new agents visible near the top of the list without jumping back from older threads. |
+
+Both use the normal page loader. Reload T3 Code after installing them. They keep the switches from the old desktop patches and work independently. Usage sends the selected dates through T3 Code's own Usage page. If a future version changes that page beyond recognition, the add-on leaves the built-in controls alone.
 
 ### Read aloud
 
@@ -299,28 +302,21 @@ An id that is both a `web/<id>.js` file and a `HELPER_MODS` entry is one add-on 
 
 ## Client patches (advanced, optional)
 
-A client patch is a T3 Code commit that changes T3 Code's own page files, for example the Usage page. The helper builds T3 Code's web client with the commit for your installed version, then swaps the rebuilt `server.asar` in while T3 Code is closed. It does this again by itself for each new T3 Code version. Windows desktop app only.
+A client patch is a T3 Code commit that changes T3 Code's own page files. The helper builds T3 Code's web client with the commit for your installed version, then swaps the rebuilt `server.asar` in while T3 Code is closed. It does this again by itself for each new T3 Code version. Windows desktop app only.
 
-You need Git, Node.js and a clone of T3 Code's repo. A new install has no client patches. To add the Usage periods patch:
+You need Git, Node.js and a clone of T3 Code's repo. A new install has no client patches. For a separate client patch, start with a clone.
 
 ```
 git clone https://github.com/pingdotgg/t3code C:\src\t3code
 git -C C:\src\t3code remote add fork https://github.com/daTuzzo/t3code
 ```
 
-Then put this in `%LOCALAPPDATA%\dat3uzzo\client-patches.json`:
+In `%LOCALAPPDATA%\dat3uzzo\client-patches.json`, set `repo` to your clone. Each entry in `patches` needs a distinct `id` and a `commits` array of commit hashes available in the clone. The helper skips the former Usage and Lineage commits when their matching browser scripts are present. It keeps other registrations.
 
 ```json
 {
   "repo": "C:\\src\\t3code",
-  "patches": [
-    {
-      "id": "usage-periods",
-      "label": "Usage: 180 days, 1 year and a custom range",
-      "commits": ["b3b98439c0be67a0a10569caa3f2bf27176b5254"],
-      "remote": "fork"
-    }
-  ]
+  "patches": []
 }
 ```
 
