@@ -176,6 +176,20 @@ class Discovery(FrontendBase):
         sources = frontend.find_sources(platform="win32", env={"LOCALAPPDATA": str(self.appdata)})
         self.assertEqual((sources[0].channel, sources[0].version), ("Stable", "0.1.16"))
 
+    def test_archive_header_is_parsed_once_until_the_file_changes(self):
+        asar = self.root / "server.asar"
+        make_client_asar(asar, version="1.0.0")
+        os.utime(asar, ns=(1, 1))
+        with mock.patch.object(frontend.json, "loads", wraps=json.loads) as loads:
+            before = frontend.read_asar_header(asar)
+            frontend.read_asar_header(asar)
+            self.assertEqual(loads.call_count, 1)
+        size = asar.stat().st_size
+        make_client_asar(asar, version="2.0.0")  # same size, new mtime: an app update
+        self.assertEqual(asar.stat().st_size, size)
+        self.assertNotEqual(frontend.read_asar_header(asar), before)
+        self.assertEqual(frontend.asar_version(asar), "2.0.0")
+
     def test_macos_finds_app_bundle_in_system_and_user_applications(self):
         sys_apps = self.root / "Applications"
         user_apps = self.root / "home" / "Applications"
@@ -397,6 +411,22 @@ class BuildAndSync(FrontendBase):
         skipped = frontend.sync_if_enabled(self.block, finder=lambda: [], platform="linux")
         self.assertEqual(skipped.outcome, "skipped")
         self.assertTrue((res.dest / "index.html").is_file())
+
+    def test_update_replaces_archive_without_changing_size_or_mtime(self):
+        asar = self.root / "server.asar"
+        update = self.root / "update.asar"
+        make_client_asar(asar, version="1.0.0", assets={"assets/app-v1.js": b"v1"})
+        make_client_asar(update, version="2.0.0", html=HTML_V1.replace("app-v1", "app-v2"),
+                         assets={"assets/app-v2.js": b"v2"})
+        for path in (asar, update):
+            os.utime(path, (1_700_000_000, 1_700_000_000))
+        self.assertEqual(asar.stat().st_size, update.stat().st_size)
+        frontend.build(source=frontend.resolve_source(asar), block=self.block)
+        os.replace(update, asar)
+        result = frontend.sync_if_enabled(self.block, finder=lambda: [frontend.resolve_source(asar)])
+        self.assertEqual(result.version, "2.0.0")
+        self.assertFalse((result.dest / "assets/app-v1.js").exists())
+        self.assertEqual((result.dest / "assets/app-v2.js").read_bytes(), b"v2")
 
     def test_watch_rebuilds_when_installed_app_updates(self):
         asar = self.root / "app.asar"
