@@ -4,6 +4,7 @@ import base64
 import faulthandler
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -252,13 +253,18 @@ class Recorder(unittest.IsolatedAsyncioTestCase):
     def test_system_audio_needs_no_loopback_device(self):
         self.native("assert args == ['audio']\n"
                     "sys.stdout.buffer.write(b'\\x01\\x02' * 800 + b'\\x03'); sys.stdout.flush()\n"
-                    "sys.stdout.buffer.write(b'\\x04'); sys.stdout.flush(); time.sleep(30)")
+                    # The pause lets the recorder read half a sample first.
+                    "time.sleep(.2)\n"
+                    "sys.stdout.buffer.write(b'\\x04'); sys.stdout.flush()\n"
+                    "open(__file__ + '.sent', 'w').close(); time.sleep(30)")
+        sent = self.root / "capture-fake.sent"
         with patch.object(recorder, "macos_loopback_device") as loopback:
             # A start in the future keeps the bytes in place. The time alignment pads only real gaps.
             with recorder.system_track(self.root, time.monotonic() + 60):
                 deadline = time.monotonic() + 5
-                while (self.root / "System.pcm").stat().st_size < 1602 and time.monotonic() < deadline:
+                while not sent.exists() and time.monotonic() < deadline:
                     time.sleep(.05)
+        self.assertTrue(sent.exists(), "the fake helper did not send its audio")
         loopback.assert_not_called()
         self.assertEqual((self.root / "System.pcm").read_bytes(), b"\x01\x02" * 800 + b"\x03\x04")
 
@@ -291,6 +297,14 @@ class RealBuild(unittest.TestCase):
         proc = subprocess.run([str(exe), "nonsense"], capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("usage: capture", proc.stderr)
+
+    @unittest.skipIf(platform.machine() == "arm64", "the build above is for Apple silicon already")
+    def test_the_swift_source_also_compiles_for_apple_silicon(self):
+        # CI builds on an Intel Mac (#39). This also checks the oldest macOS that the recorder supports.
+        target = "arm64-apple-macosx" + ".".join(map(str, mac_capture.MIN_MACOS))
+        proc = subprocess.run([*mac_capture.compiler(), "-typecheck", "-swift-version", "5", "-target", target,
+                               str(mac_capture.SOURCE)], capture_output=True, text=True, timeout=240)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
 
 
 if __name__ == "__main__":

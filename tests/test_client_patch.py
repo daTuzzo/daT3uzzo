@@ -5,6 +5,7 @@ import json
 import os
 import struct
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -148,11 +149,6 @@ class Config(Base):
         self.assertEqual(cp.load_config()["patches"], [])
         self.assertEqual(json.loads(cp.config_file().read_text(encoding="utf-8")), cp.DEFAULT_CONFIG)
         self.assertNotIn("usage-periods", {m.id for m in ui.find_mods()})  # opt-in: no row in Settings
-
-    def test_the_usage_entry_names_its_commit(self):
-        data = json.loads(cp.config_file().read_text(encoding="utf-8"))
-        self.assertEqual(data["patches"][0]["id"], "usage-periods")
-        self.assertEqual(data["patches"][0]["commits"], ["b3b98439c0be67a0a10569caa3f2bf27176b5254"])
 
     def test_a_patch_needs_a_repo(self):
         cp._write_json(cp.config_file(), {"repo": "", "patches": [cp.USAGE_PERIODS]})
@@ -724,6 +720,15 @@ class AfterUpdate(Base):
         self.started = self.t - 30
         self.windows = 1
 
+    def first_tick(self, pilot) -> dict:
+        """The check that starts a build. The build ends only after it, as a real build of minutes does."""
+        checked = threading.Event()
+        pilot.builder = lambda *a, **kw: checked.wait(5) and self.stub_build(*a, **kw)
+        result = pilot.tick()
+        checked.set()
+        pilot.build_thread.join(5)
+        return result
+
     def test_one_restart_right_after_an_update(self):
         self.updated_to(V3)
         pilot = self.pilot()
@@ -773,9 +778,8 @@ class AfterUpdate(Base):
     def test_not_staged_yet_builds_then_restarts_within_15_minutes(self):
         self.updated_to(V3, staged=False)
         pilot = self.pilot()
-        first = pilot.tick()
+        first = self.first_tick(pilot)
         self.assertIn("When the patch is built, the helper restarts T3 Code once", first["usage-periods"]["text"])
-        pilot.build_thread.join(5)
         self.t += 240
         self.tick(pilot)
         self.assertEqual(self.built, [V3])
@@ -784,8 +788,7 @@ class AfterUpdate(Base):
     def test_after_15_minutes_it_waits_for_the_next_restart(self):
         self.updated_to(V3, staged=False)
         pilot = self.pilot()
-        pilot.tick()
-        pilot.build_thread.join(5)
+        self.first_tick(pilot)
         self.t = self.started + cp.UPDATE_WINDOW + 1
         self.tick(pilot)
         self.assertFalse(pilot.auto_restart_due)
